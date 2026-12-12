@@ -1,5 +1,5 @@
 // Service Worker: オフライン起動および高速キャッシュ対応
-const CACHE_NAME = "soccer-tactical-pwa-v1";
+const CACHE_NAME = "soccer-tactical-pwa-v2";
 const CORE_ASSETS = [
   "./",
   "./index.html",

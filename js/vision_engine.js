@@ -383,241 +383,245 @@ export class BrowserVisionEngine {
       if (onProgress) onProgress(4, msg);
     });
 
-    // 解析専用のオフスクリーン video 要素を生成
+    // 解析専用の動画要素を生成（iOS SafariはDOM外やdisplay:noneだとデコードが止まるため1px不可視要素としてDOMに配置）
     const video = document.createElement("video");
-    video.src = videoFileUrl;
+    video.style.position = "fixed";
+    video.style.left = "-9999px";
+    video.style.top = "0";
+    video.style.width = "1px";
+    video.style.height = "1px";
+    video.style.opacity = "0.001";
+    video.style.pointerEvents = "none";
     video.muted = true;
+    video.defaultMuted = true;
     video.playsInline = true;
+    video.setAttribute("muted", "");
+    video.setAttribute("playsinline", "");
     video.setAttribute("webkit-playsinline", "true");
-    video.preload = "auto";
+    video.preload = "metadata";
+    document.body.appendChild(video);
 
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("動画の読み込みがタイムアウトしました")), 15000);
-      video.onloadeddata = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      video.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error("この動画形式はブラウザでデコードできませんでした（MP4形式をお試しください）"));
-      };
-    });
+    try {
+      await loadVideoElementSafe(video, videoFileUrl, 60000);
 
-    const vidW = video.videoWidth || 1280;
-    const vidH = video.videoHeight || 720;
-    const duration = video.duration || endSec;
+      const vidW = video.videoWidth || 1280;
+      const vidH = video.videoHeight || 720;
+      const duration = video.duration || endSec;
 
-    const actualStart = Math.max(0, Math.min(startSec, duration));
-    const actualEnd = Math.max(actualStart + 0.5, Math.min(endSec, duration));
+      const actualStart = Math.max(0, Math.min(startSec, duration));
+      const actualEnd = Math.max(actualStart + 0.5, Math.min(endSec, duration));
 
-    // 推論用オフスクリーンCanvas（長辺最大960pxに正規化してメモリ・速度を最適化）
-    const maxDim = 960;
-    const scale = Math.min(1.0, maxDim / Math.max(vidW, vidH));
-    const workW = Math.round(vidW * scale);
-    const workH = Math.round(vidH * scale);
+      // 推論用オフスクリーンCanvas（長辺最大960pxに正規化してメモリ・速度を最適化）
+      const maxDim = 960;
+      const scale = Math.min(1.0, maxDim / Math.max(vidW, vidH));
+      const workW = Math.round(vidW * scale);
+      const workH = Math.round(vidH * scale);
 
-    const frameCanvas = document.createElement("canvas");
-    frameCanvas.width = workW;
-    frameCanvas.height = workH;
-    const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
+      const frameCanvas = document.createElement("canvas");
+      frameCanvas.width = workW;
+      frameCanvas.height = workH;
+      const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
 
-    // タイル分割スキャン用のサブCanvas（奥の小さい選手の検出力アップ用）
-    const tileCanvas = document.createElement("canvas");
-    const tileCtx = tileCanvas.getContext("2d");
+      // タイル分割スキャン用のサブCanvas（奥の小さい選手の検出力アップ用）
+      const tileCanvas = document.createElement("canvas");
+      const tileCtx = tileCanvas.getContext("2d");
 
-    const dt = 1.0 / Math.max(2, Math.min(12, sampleFps));
-    const timestamps = [];
-    for (let t = actualStart; t <= actualEnd + 1e-4; t += dt) {
-      timestamps.push(Number(Math.min(actualEnd, t).toFixed(3)));
-      if (t >= actualEnd) break;
-    }
-
-    // マルチオブジェクトトラッカー状態
-    let nextTrackId = 1;
-    const activeTracks = []; // { id, lastStep, px, py, vxPitch, vyPitch, boxNorm }
-    const tracksRaw = new Map(); // id -> { frames: Map(stepIdx -> {x,y,vx,vy}), colorsRgb: [] }
-    const ballPositions = new Map(); // stepIdx -> {x,y,vx,vy}
-
-    for (let stepIdx = 0; stepIdx < timestamps.length; stepIdx++) {
-      const tSec = timestamps[stepIdx];
-      await seekVideoTo(video, tSec);
-
-      frameCtx.drawImage(video, 0, 0, workW, workH);
-
-      // 1. 全体フレームでのAI検出
-      const rawBoxes = this._detectOnCanvas(detector, frameCanvas, 0, 0, workW, workH);
-
-      // 2. 高精度タイル分割スキャン（ONの場合、左右60%オーバーラップ領域を拡大推論して小さい選手も拾う）
-      if (enableTiledScan) {
-        const tw = Math.round(workW * 0.6);
-        const th = Math.round(workH * 0.78);
-        const topOffset = Math.round(workH * 0.08);
-        tileCanvas.width = tw;
-        tileCanvas.height = th;
-
-        // 左タイル
-        tileCtx.drawImage(frameCanvas, 0, topOffset, tw, th, 0, 0, tw, th);
-        const leftBoxes = this._detectOnCanvas(detector, tileCanvas, 0, topOffset, workW, workH);
-        rawBoxes.push(...leftBoxes);
-
-        // 右タイル
-        const rightOffset = workW - tw;
-        tileCtx.drawImage(frameCanvas, rightOffset, topOffset, tw, th, 0, 0, tw, th);
-        const rightBoxes = this._detectOnCanvas(detector, tileCanvas, rightOffset, topOffset, workW, workH);
-        rawBoxes.push(...rightBoxes);
+      const dt = 1.0 / Math.max(2, Math.min(12, sampleFps));
+      const timestamps = [];
+      for (let t = actualStart; t <= actualEnd + 1e-4; t += dt) {
+        timestamps.push(Number(Math.min(actualEnd, t).toFixed(3)));
+        if (t >= actualEnd) break;
       }
 
-      const detections = applyNMS(rawBoxes, 0.46);
+      // マルチオブジェクトトラッカー状態
+      let nextTrackId = 1;
+      const activeTracks = []; // { id, lastStep, px, py, vxPitch, vyPitch, boxNorm }
+      const tracksRaw = new Map(); // id -> { frames: Map(stepIdx -> {x,y,vx,vy}), colorsRgb: [] }
+      const ballPositions = new Map(); // stepIdx -> {x,y,vx,vy}
 
-      // 人物とボールに振り分け＆ホモグラフィ射影変換
-      const personCandidates = [];
-      let bestBall = null;
+      for (let stepIdx = 0; stepIdx < timestamps.length; stepIdx++) {
+        const tSec = timestamps[stepIdx];
+        await seekVideoTo(video, tSec);
 
-      for (const det of detections) {
-        const footXNorm = ((det.x1 + det.x2) * 0.5) / workW;
-        const footYNorm = det.y2 / workH;
-        const mapped = applyHomography(H, footXNorm, footYNorm);
+        frameCtx.drawImage(video, 0, 0, workW, workH);
 
-        const margin = filterOutside ? 0.14 : 0.65;
-        if (
-          mapped.x < -margin ||
-          mapped.x > 1.0 + margin ||
-          mapped.y < -margin ||
-          mapped.y > 1.0 + margin
-        ) {
-          continue;
+        // 1. 全体フレームでのAI検出
+        const rawBoxes = this._detectOnCanvas(detector, frameCanvas, 0, 0, workW, workH);
+
+        // 2. 高精度タイル分割スキャン（ONの場合、左右60%オーバーラップ領域を拡大推論して小さい選手も拾う）
+        if (enableTiledScan) {
+          const tw = Math.round(workW * 0.6);
+          const th = Math.round(workH * 0.78);
+          const topOffset = Math.round(workH * 0.08);
+          tileCanvas.width = tw;
+          tileCanvas.height = th;
+
+          // 左タイル
+          tileCtx.drawImage(frameCanvas, 0, topOffset, tw, th, 0, 0, tw, th);
+          const leftBoxes = this._detectOnCanvas(detector, tileCanvas, 0, topOffset, workW, workH);
+          rawBoxes.push(...leftBoxes);
+
+          // 右タイル
+          const rightOffset = workW - tw;
+          tileCtx.drawImage(frameCanvas, rightOffset, topOffset, tw, th, 0, 0, tw, th);
+          const rightBoxes = this._detectOnCanvas(detector, tileCanvas, rightOffset, topOffset, workW, workH);
+          rawBoxes.push(...rightBoxes);
         }
 
-        const px = Math.max(-0.06, Math.min(1.06, mapped.x));
-        const py = Math.max(-0.06, Math.min(1.06, mapped.y));
+        const detections = applyNMS(rawBoxes, 0.46);
 
-        if (det.category === "sports ball") {
-          if (!bestBall || det.score > bestBall.score) {
-            bestBall = { score: det.score, x: px, y: py, vx: footXNorm, vy: footYNorm };
+        // 人物とボールに振り分け＆ホモグラフィ射影変換
+        const personCandidates = [];
+        let bestBall = null;
+
+        for (const det of detections) {
+          const footXNorm = ((det.x1 + det.x2) * 0.5) / workW;
+          const footYNorm = det.y2 / workH;
+          const mapped = applyHomography(H, footXNorm, footYNorm);
+
+          const margin = filterOutside ? 0.14 : 0.65;
+          if (
+            mapped.x < -margin ||
+            mapped.x > 1.0 + margin ||
+            mapped.y < -margin ||
+            mapped.y > 1.0 + margin
+          ) {
+            continue;
           }
-        } else if (det.category === "person") {
-          personCandidates.push({
-            box: det,
-            boxNorm: {
-              x1: det.x1 / workW,
-              y1: det.y1 / workH,
-              x2: det.x2 / workW,
-              y2: det.y2 / workH,
-            },
-            px,
-            py,
-            vx: Number(footXNorm.toFixed(4)),
-            vy: Number(footYNorm.toFixed(4)),
+
+          const px = Math.max(-0.06, Math.min(1.06, mapped.x));
+          const py = Math.max(-0.06, Math.min(1.06, mapped.y));
+
+          if (det.category === "sports ball") {
+            if (!bestBall || det.score > bestBall.score) {
+              bestBall = { score: det.score, x: px, y: py, vx: footXNorm, vy: footYNorm };
+            }
+          } else if (det.category === "person") {
+            personCandidates.push({
+              box: det,
+              boxNorm: {
+                x1: det.x1 / workW,
+                y1: det.y1 / workH,
+                x2: det.x2 / workW,
+                y2: det.y2 / workH,
+              },
+              px,
+              py,
+              vx: Number(footXNorm.toFixed(4)),
+              vy: Number(footYNorm.toFixed(4)),
+            });
+          }
+        }
+
+        if (bestBall) {
+          ballPositions.set(stepIdx, {
+            x: Number(bestBall.x.toFixed(4)),
+            y: Number(bestBall.y.toFixed(4)),
+            vx: Number(bestBall.vx.toFixed(4)),
+            vy: Number(bestBall.vy.toFixed(4)),
           });
         }
-      }
 
-      if (bestBall) {
-        ballPositions.set(stepIdx, {
-          x: Number(bestBall.x.toFixed(4)),
-          y: Number(bestBall.y.toFixed(4)),
-          vx: Number(bestBall.vx.toFixed(4)),
-          vy: Number(bestBall.vy.toFixed(4)),
-        });
-      }
-
-      // 既存トラックとのコスト最小マッチング（2Dピッチ予測位置距離 + 画像IoU）
-      const maxGapSteps = Math.max(4, Math.round(sampleFps * 0.9));
-      for (let i = activeTracks.length - 1; i >= 0; i--) {
-        if (stepIdx - activeTracks[i].lastStep > maxGapSteps) {
-          activeTracks.splice(i, 1);
+        // 既存トラックとのコスト最小マッチング（2Dピッチ予測位置距離 + 画像IoU）
+        const maxGapSteps = Math.max(4, Math.round(sampleFps * 0.9));
+        for (let i = activeTracks.length - 1; i >= 0; i--) {
+          if (stepIdx - activeTracks[i].lastStep > maxGapSteps) {
+            activeTracks.splice(i, 1);
+          }
         }
-      }
 
-      const pairs = [];
-      for (let tIdx = 0; tIdx < activeTracks.length; tIdx++) {
-        const tr = activeTracks[tIdx];
-        const gap = stepIdx - tr.lastStep;
-        const predX = tr.px + tr.vxPitch * gap;
-        const predY = tr.py + tr.vyPitch * gap;
+        const pairs = [];
+        for (let tIdx = 0; tIdx < activeTracks.length; tIdx++) {
+          const tr = activeTracks[tIdx];
+          const gap = stepIdx - tr.lastStep;
+          const predX = tr.px + tr.vxPitch * gap;
+          const predY = tr.py + tr.vyPitch * gap;
 
+          for (let cIdx = 0; cIdx < personCandidates.length; cIdx++) {
+            const cand = personCandidates[cIdx];
+            const pitchDist = Math.hypot(cand.px - predX, cand.py - predY);
+            const iou = computeIoU(tr.boxNorm, cand.boxNorm);
+            // 1ステップあたりコート幅の22%以上ワープする組み合わせは別人とみなす
+            const maxAllowedDist = 0.16 + 0.05 * Math.min(gap, 4);
+            if (pitchDist > maxAllowedDist && iou < 0.15) continue;
+
+            const cost = pitchDist - iou * 0.18;
+            pairs.push({ tIdx, cIdx, cost });
+          }
+        }
+
+        pairs.sort((a, b) => a.cost - b.cost);
+        const usedTracks = new Set();
+        const usedCands = new Set();
+
+        for (const pair of pairs) {
+          if (usedTracks.has(pair.tIdx) || usedCands.has(pair.cIdx)) continue;
+          usedTracks.add(pair.tIdx);
+          usedCands.add(pair.cIdx);
+
+          const tr = activeTracks[pair.tIdx];
+          const cand = personCandidates[pair.cIdx];
+          const gap = Math.max(1, stepIdx - tr.lastStep);
+          tr.vxPitch = 0.5 * tr.vxPitch + 0.5 * ((cand.px - tr.px) / gap);
+          tr.vyPitch = 0.5 * tr.vyPitch + 0.5 * ((cand.py - tr.py) / gap);
+          tr.px = cand.px;
+          tr.py = cand.py;
+          tr.boxNorm = cand.boxNorm;
+          tr.lastStep = stepIdx;
+
+          this._recordTrackObservation(tracksRaw, tr.id, stepIdx, cand, frameCtx, workW, workH);
+        }
+
+        // 未マッチの新規選手トラックを登録
         for (let cIdx = 0; cIdx < personCandidates.length; cIdx++) {
+          if (usedCands.has(cIdx)) continue;
           const cand = personCandidates[cIdx];
-          const pitchDist = Math.hypot(cand.px - predX, cand.py - predY);
-          const iou = computeIoU(tr.boxNorm, cand.boxNorm);
-          // 1ステップあたりコート幅の22%以上ワープする組み合わせは別人とみなす
-          const maxAllowedDist = 0.16 + 0.05 * Math.min(gap, 4);
-          if (pitchDist > maxAllowedDist && iou < 0.15) continue;
-
-          const cost = pitchDist - iou * 0.18;
-          pairs.push({ tIdx, cIdx, cost });
+          const newId = nextTrackId++;
+          activeTracks.push({
+            id: newId,
+            lastStep: stepIdx,
+            px: cand.px,
+            py: cand.py,
+            vxPitch: 0,
+            vyPitch: 0,
+            boxNorm: cand.boxNorm,
+          });
+          this._recordTrackObservation(tracksRaw, newId, stepIdx, cand, frameCtx, workW, workH);
         }
+
+        if (onProgress) {
+          const pct = Math.min(95, Math.round(((stepIdx + 1) / timestamps.length) * 88) + 6);
+          onProgress(pct, `スマホ内AIで動きを解析中... (${stepIdx + 1}/${timestamps.length} フレーム)`);
+        }
+
+        // UIスレッドをブロックしないよう1フレーム待機
+        await new Promise((r) => setTimeout(r, 0));
       }
 
-      pairs.sort((a, b) => a.cost - b.cost);
-      const usedTracks = new Set();
-      const usedCands = new Set();
+      if (onProgress) onProgress(97, "軌道のスムージングとチーム色分けを実行中...");
 
-      for (const pair of pairs) {
-        if (usedTracks.has(pair.tIdx) || usedCands.has(pair.cIdx)) continue;
-        usedTracks.add(pair.tIdx);
-        usedCands.add(pair.cIdx);
+      const playersOutput = this._postprocessPlayerTracks(tracksRaw, timestamps.length);
+      const ballOutput = this._postprocessBallTrack(ballPositions, timestamps.length);
 
-        const tr = activeTracks[pair.tIdx];
-        const cand = personCandidates[pair.cIdx];
-        const gap = Math.max(1, stepIdx - tr.lastStep);
-        tr.vxPitch = 0.5 * tr.vxPitch + 0.5 * ((cand.px - tr.px) / gap);
-        tr.vyPitch = 0.5 * tr.vyPitch + 0.5 * ((cand.py - tr.py) / gap);
-        tr.px = cand.px;
-        tr.py = cand.py;
-        tr.boxNorm = cand.boxNorm;
-        tr.lastStep = stepIdx;
-
-        this._recordTrackObservation(tracksRaw, tr.id, stepIdx, cand, frameCtx, workW, workH);
-      }
-
-      // 未マッチの新規選手トラックを登録
-      for (let cIdx = 0; cIdx < personCandidates.length; cIdx++) {
-        if (usedCands.has(cIdx)) continue;
-        const cand = personCandidates[cIdx];
-        const newId = nextTrackId++;
-        activeTracks.push({
-          id: newId,
-          lastStep: stepIdx,
-          px: cand.px,
-          py: cand.py,
-          vxPitch: 0,
-          vyPitch: 0,
-          boxNorm: cand.boxNorm,
-        });
-        this._recordTrackObservation(tracksRaw, newId, stepIdx, cand, frameCtx, workW, workH);
-      }
-
-      if (onProgress) {
-        const pct = Math.min(95, Math.round(((stepIdx + 1) / timestamps.length) * 88) + 6);
-        onProgress(pct, `スマホ内AIで動きを解析中... (${stepIdx + 1}/${timestamps.length} フレーム)`);
-      }
-
-      // UIスレッドをブロックしないよう1フレーム待機
-      await new Promise((r) => setTimeout(r, 0));
+      return {
+        video: {
+          width: vidW,
+          height: vidH,
+          start_sec: actualStart,
+          end_sec: actualEnd,
+          sample_fps: sampleFps,
+        },
+        timestamps,
+        players: playersOutput,
+        ball: ballOutput,
+      };
+    } finally {
+      // メモリおよび一時DOM要素を確実に解放
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+      video.remove();
     }
-
-    if (onProgress) onProgress(97, "軌道のスムージングとチーム色分けを実行中...");
-
-    const playersOutput = this._postprocessPlayerTracks(tracksRaw, timestamps.length);
-    const ballOutput = this._postprocessBallTrack(ballPositions, timestamps.length);
-
-    // メモリ解放
-    video.removeAttribute("src");
-    video.load();
-
-    return {
-      video: {
-        width: vidW,
-        height: vidH,
-        start_sec: actualStart,
-        end_sec: actualEnd,
-        sample_fps: sampleFps,
-      },
-      timestamps,
-      players: playersOutput,
-      ball: ballOutput,
-    };
   }
 
   _detectOnCanvas(detector, canvas, offsetX, offsetY, fullW, fullH) {
@@ -801,11 +805,65 @@ export class BrowserVisionEngine {
 }
 
 /**
+ * iPhone Safari / Android Chrome で動画メタデータ読み込み＆デコーダー起動を確実に行うヘルパー
+ * （iOS Safariは未アタッチ要素や preload="auto" のみの loadeddata を発火しないため、
+ *   loadedmetadata + load() + 一瞬のミュート再生/停止で確実にフレーム描画可能にする）
+ */
+export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000) {
+  await new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      video.removeEventListener("loadedmetadata", onReady);
+      video.removeEventListener("loadeddata", onReady);
+      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("error", onErr);
+    };
+    const onReady = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("この動画形式はブラウザで再生できませんでした（標準のMP4/MOV形式をお試しください）"));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("動画の読み込みがタイムアウトしました（動画が非常に大きいか非対応形式の可能性があります）"));
+    }, timeoutMs);
+
+    video.addEventListener("loadedmetadata", onReady);
+    video.addEventListener("loadeddata", onReady);
+    video.addEventListener("canplay", onReady);
+    video.addEventListener("error", onErr);
+
+    video.src = srcUrl;
+    video.load();
+  });
+
+  // iOS Safari でデコーダーを起こし、drawImage が黒画面にならないようにする
+  try {
+    video.muted = true;
+    await video.play();
+    video.pause();
+  } catch (_) {
+    // 自動再生が制限された環境でも後続の seekVideoTo でフレーム展開される
+  }
+}
+
+/**
  * iPhone Safari / Android Chrome で確実に指定秒数のフレームを描画状態までシークするヘルパー
  */
 export function seekVideoTo(video, timeSec) {
   return new Promise((resolve) => {
-    const target = Math.max(0, Math.min(video.duration || timeSec, timeSec));
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : timeSec;
+    const target = Math.max(0, Math.min(dur, timeSec));
     if (Math.abs(video.currentTime - target) < 0.015 && video.readyState >= 2) {
       resolve();
       return;
@@ -814,14 +872,13 @@ export function seekVideoTo(video, timeSec) {
     const finish = () => {
       if (done) return;
       done = true;
-      video.removeEventListener("seeked", finish);
-      resolve();
-    };
-    const fallbackTimer = setTimeout(finish, 1800);
-    video.addEventListener("seeked", () => {
       clearTimeout(fallbackTimer);
-      finish();
-    }, { once: true });
+      video.removeEventListener("seeked", finish);
+      // iOS Safari で seeked 直後の1フレーム描画を安定させるためわずかに待つ
+      requestAnimationFrame(() => resolve());
+    };
+    const fallbackTimer = setTimeout(finish, 2500);
+    video.addEventListener("seeked", finish, { once: true });
     video.currentTime = target;
   });
 }

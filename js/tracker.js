@@ -14,7 +14,7 @@ import {
   normToCanvas,
   canvasToNorm,
 } from "./pitch.js";
-import { BrowserVisionEngine, seekVideoTo } from "./vision_engine.js";
+import { BrowserVisionEngine, loadVideoElementSafe, seekVideoTo } from "./vision_engine.js";
 
 const POINT_LABELS = ["①左奥", "②右奥", "③右手前", "④左手前"];
 const POINT_COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6"];
@@ -238,31 +238,34 @@ export class VideoTrackerController {
         URL.revokeObjectURL(this.videoObjectUrl);
       }
       if (this.previewVideoEl) {
+        this.previewVideoEl.pause();
         this.previewVideoEl.removeAttribute("src");
         this.previewVideoEl.load();
+        this.previewVideoEl.remove();
       }
 
       const objUrl = URL.createObjectURL(file);
       this.videoObjectUrl = objUrl;
 
+      // iOS SafariはDOM外やdisplay:noneのvideoを自動ロードしないため1px不可視要素としてDOMに配置
       const vid = document.createElement("video");
-      vid.src = objUrl;
+      vid.style.position = "fixed";
+      vid.style.left = "-9999px";
+      vid.style.top = "0";
+      vid.style.width = "1px";
+      vid.style.height = "1px";
+      vid.style.opacity = "0.001";
+      vid.style.pointerEvents = "none";
       vid.muted = true;
+      vid.defaultMuted = true;
       vid.playsInline = true;
+      vid.setAttribute("muted", "");
+      vid.setAttribute("playsinline", "");
       vid.setAttribute("webkit-playsinline", "true");
-      vid.preload = "auto";
+      vid.preload = "metadata";
+      document.body.appendChild(vid);
 
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error("動画の読み込みがタイムアウトしました")), 15000);
-        vid.onloadeddata = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        vid.onerror = () => {
-          clearTimeout(timer);
-          reject(new Error("この動画ファイルはブラウザで再生できない形式です（標準のMP4/MOVをお試しください）"));
-        };
-      });
+      await loadVideoElementSafe(vid, objUrl, 60000);
 
       this.previewVideoEl = vid;
       const dur = Math.max(0.5, vid.duration || 12);
