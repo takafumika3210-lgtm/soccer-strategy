@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="作戦ボードAI" />
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon.svg" />
+  <title>Soccer Tactical AI - スマホ完結作戦ボード＆動画解析</title>
+  <link rel="stylesheet" href="./css/styles.css" />
+</head>
+<body>
+  <!-- トップヘッダー -->
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-icon">⚽</span>
+      <div class="brand-text">
+        <h1>Soccer Tactical AI</h1>
+        <span class="brand-sub">スマホ内完結・動画AI解析 ＆ 反省作戦ボード</span>
+      </div>
+    </div>
+
+    <!-- メインモード切替タブ -->
+    <nav class="mode-tabs" role="tablist">
+      <button id="tab-board" class="mode-tab active" data-mode="board" role="tab" aria-selected="true">
+        🎯 作戦ボード <span class="badge">5v5反省</span>
+      </button>
+      <button id="tab-tracker" class="mode-tab" data-mode="tracker" role="tab" aria-selected="false">
+        🎬 動画AI解析
+      </button>
+    </nav>
+
+    <div class="header-actions">
+      <button id="btn-open-pwa" class="btn btn-ghost btn-sm" title="スマホのホーム画面にアプリとして追加・共有">
+        📲 アプリ追加 / 共有
+      </button>
+    </div>
+  </header>
+
+  <!-- メインコンテンツ領域 -->
+  <main class="app-main">
+
+    <!-- ==========================================
+         モード1: 作戦ボードモード（5対5再現・反省用）
+         ========================================== -->
+    <section id="view-board" class="mode-view active">
+      <div class="board-layout">
+        <!-- 左/上: ピッチ＆ツールバーエリア -->
+        <div class="board-stage-card">
+          <!-- 上部クイック設定バー -->
+          <div class="toolbar-row">
+            <div class="tool-group">
+              <label class="tool-label" for="select-preset">配置:</label>
+              <select id="select-preset" class="form-select">
+                <option value="5v5_diamond">5対5 (ダイヤモンド vs ボックス)</option>
+                <option value="5v5_press">5対5 (前線プレス vs ビルドアップ)</option>
+                <option value="5v5_kickoff">5対5 (整列 / キックオフ)</option>
+                <option value="6v6_basic">6対6 (ミニゲーム)</option>
+                <option value="8v8_basic">8対8 (ソサイチ / ジュニア)</option>
+                <option value="11v11_442">11対11 (4-4-2 vs 4-3-3)</option>
+              </select>
+              <button id="btn-apply-preset" class="btn btn-secondary btn-sm">初期配置に戻す</button>
+            </div>
+
+            <div class="tool-group">
+              <label class="tool-label" for="select-pitch-type">コート:</label>
+              <select id="select-pitch-type" class="form-select">
+                <option value="futsal">フットサル / ミニコート</option>
+                <option value="half">ハーフコート (攻守局面)</option>
+                <option value="full">フルコート (11人制)</option>
+              </select>
+            </div>
+          </div>
+
+          <!-- 描画・操作ツールバー -->
+          <div class="draw-toolbar">
+            <button class="tool-btn active" data-tool="move" title="選手・ボールをドラッグ移動">
+              👆 動かす
+            </button>
+            <button class="tool-btn" data-tool="pass" title="パスコース（実線矢印）を描く">
+              ➡️ パス線
+            </button>
+            <button class="tool-btn" data-tool="run" title="選手の動き・ドリブル（破線矢印）を描く">
+              〰️ 動き線
+            </button>
+            <button class="tool-btn" data-tool="free" title="スペースなどをフリーハンドで囲む">
+              ✏️ ペン
+            </button>
+            <div class="tool-divider"></div>
+            <button id="btn-undo-draw" class="tool-btn" title="直前の線を1本消す">
+              ↩️ 戻す
+            </button>
+            <button id="btn-clear-draw" class="tool-btn" title="現在のシーンの線をすべて消す">
+              🧹 線消去
+            </button>
+            <label class="toggle-chip" title="前シーンからの移動ガイド線を表示">
+              <input type="checkbox" id="chk-show-ghost" checked />
+              <span>軌跡ガイド</span>
+            </label>
+          </div>
+
+          <!-- 作戦ボードCanvas本体 -->
+          <div class="canvas-wrapper" id="board-canvas-wrapper">
+            <canvas id="tactical-canvas"></canvas>
+            <!-- 再生中に表示するシーンメモオーバーレイ -->
+            <div id="board-note-overlay" class="note-overlay hidden"></div>
+          </div>
+
+          <!-- アニメーション再生＆キーフレーム（シーン）コントロールパネル -->
+          <div class="timeline-panel">
+            <div class="playback-row">
+              <div class="playback-buttons">
+                <button id="btn-first-scene" class="icon-btn" title="最初のシーンへ">⏮</button>
+                <button id="btn-prev-scene" class="icon-btn" title="前のシーンへ">◀</button>
+                <button id="btn-play-board" class="btn btn-primary play-main-btn">▶ 再生</button>
+                <button id="btn-next-scene" class="icon-btn" title="次のシーンへ">▶</button>
+              </div>
+
+              <div class="timeline-slider-wrap">
+                <input type="range" id="board-timeline-slider" min="0" max="0" step="0.01" value="0" />
+                <div class="timeline-time-label">
+                  <span id="board-scene-indicator">シーン 1 / 1</span>
+                </div>
+              </div>
+
+              <div class="speed-control">
+                <select id="select-board-speed" class="form-select form-select-sm" title="アニメーション速度">
+                  <option value="0.6">0.6x ゆっくり</option>
+                  <option value="1.0" selected>1.0x 標準</option>
+                  <option value="1.6">1.6x 速め</option>
+                </select>
+              </div>
+            </div>
+
+            <!-- シーン（コマ）一覧＆追加バー -->
+            <div class="scenes-strip-row">
+              <div id="scenes-list" class="scenes-list"></div>
+              <div class="scene-actions">
+                <button id="btn-add-scene" class="btn btn-accent btn-sm">
+                  ＋ 次の動きを追加
+                </button>
+                <button id="btn-delete-scene" class="btn btn-danger-ghost btn-sm" title="現在のシーンを削除">
+                  🗑 コマ削除
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右/下: 反省メモ・選手編集・保存パネル -->
+        <aside class="board-side-panel">
+          <!-- シーン反省メモ -->
+          <div class="panel-card">
+            <h3 class="panel-title">📝 この場面の反省メモ</h3>
+            <textarea
+              id="input-scene-note"
+              class="form-textarea"
+              rows="2"
+              placeholder="例: ここで赤3番がボール保持者に寄せすぎて裏のスペースが空いた"
+            ></textarea>
+          </div>
+
+          <!-- 選択中の駒の編集＆選手追加 -->
+          <div class="panel-card">
+            <h3 class="panel-title">👕 選手・駒の編集</h3>
+            <div id="selected-token-editor" class="token-editor">
+              <p class="muted-hint">盤面の選手をタップすると名前・背番号を変更できます</p>
+            </div>
+            <div class="token-edit-controls hidden" id="token-edit-controls">
+              <div class="input-inline">
+                <label for="input-token-label">表示名/番号:</label>
+                <input type="text" id="input-token-label" class="form-input" maxlength="6" placeholder="例: 7 / タカ" />
+              </div>
+              <div class="btn-row-compact">
+                <button id="btn-switch-token-team" class="btn btn-secondary btn-xs">🔄 チーム切替</button>
+                <button id="btn-delete-token" class="btn btn-danger-ghost btn-xs">✕ この選手を削除</button>
+              </div>
+            </div>
+
+            <div class="add-tokens-row">
+              <button id="btn-add-red" class="btn btn-team-a btn-sm">＋ 赤選手</button>
+              <button id="btn-add-blue" class="btn btn-team-b btn-sm">＋ 青選手</button>
+              <button id="btn-reset-ball" class="btn btn-secondary btn-sm">⚽ ボール中央</button>
+            </div>
+          </div>
+
+          <!-- 作戦データの保存・読込 -->
+          <div class="panel-card">
+            <h3 class="panel-title">💾 反省データの保存・共有</h3>
+            <div class="btn-row-wrap">
+              <button id="btn-export-json" class="btn btn-secondary btn-sm">⬇ ファイル保存</button>
+              <label class="btn btn-secondary btn-sm file-label-btn">
+                📂 読込
+                <input type="file" id="input-import-json" accept=".json,application/json" hidden />
+              </label>
+              <button id="btn-new-board" class="btn btn-danger-ghost btn-sm">✨ 新規リセット</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==========================================
+         モード2: 動画AI解析モード（スマホ内完結・通信量ゼロ）
+         ========================================== -->
+    <section id="view-tracker" class="mode-view">
+      <!-- ステップインジケーター -->
+      <div class="stepper-bar">
+        <div class="step-pill active" id="step-pill-1" data-step="1">1. 動画を選択</div>
+        <div class="step-arrow">›</div>
+        <div class="step-pill" id="step-pill-2" data-step="2">2. コート4点指定</div>
+        <div class="step-arrow">›</div>
+        <div class="step-pill" id="step-pill-3" data-step="3">3. 2D作戦ボード再生</div>
+      </div>
+
+      <!-- STEP 1: 動画選択カード（サーバー送信なし） -->
+      <div id="tracker-step-1" class="tracker-step-card active">
+        <div class="upload-dropzone" id="upload-dropzone">
+          <div class="upload-icon">📱</div>
+          <h2>スマホ内のサッカー動画を選択</h2>
+          <p>
+            動画は外部サーバーへ送信されず、<strong>お使いのスマホの中だけ</strong>でAI解析されます。<br />
+            通信量（ギガ）を消費せず、グラウンドでもすぐ読み込めます。
+          </p>
+          <label class="btn btn-primary btn-lg file-label-btn">
+            📁 写真ライブラリ / 動画を選択
+            <input type="file" id="input-video-file" accept="video/*" hidden />
+          </label>
+          <div id="upload-progress-wrap" class="progress-wrap hidden">
+            <div class="progress-bar"><div id="upload-progress-fill" class="progress-fill"></div></div>
+            <p id="upload-status-text" class="status-text">読み込み中...</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEP 2: コート基準4点キャリブレーション＆解析設定 -->
+      <div id="tracker-step-2" class="tracker-step-card hidden">
+        <div class="calib-grid">
+          <!-- 左: 動画フレーム上の4点指定 -->
+          <div class="panel-card calib-video-card">
+            <div class="card-header-between">
+              <h3>① 動画内のコート基準4点を合わせる</h3>
+              <button id="btn-change-video" class="btn btn-ghost btn-xs">別の動画を選ぶ</button>
+            </div>
+            <p class="helper-text">
+              動画上の<strong>①左奥 → ②右奥 → ③右手前 → ④左手前</strong>の4つのマーカーを指で動かしてコートの角やライン交点に合わせてください。（ドラッグ中は拡大ルーペが出ます）
+            </p>
+
+            <div class="calib-canvas-wrap">
+              <canvas id="calib-video-canvas"></canvas>
+            </div>
+
+            <div class="frame-seek-row">
+              <label for="slider-calib-frame">基準画像の位置:</label>
+              <input type="range" id="slider-calib-frame" min="0" max="10" step="0.2" value="0" />
+              <span id="label-calib-frame-sec">0.0秒</span>
+            </div>
+          </div>
+
+          <!-- 右: 2Dボード上の対応エリア＆スマホ内AI解析設定 -->
+          <div class="panel-card calib-settings-card">
+            <h3>② 対応する2Dコート範囲 ＆ AI解析設定</h3>
+            <p class="helper-text">
+              動画の①〜④の4点が、2D作戦ボード上のどの範囲に当たるか選択（または指で微調整）してください。
+            </p>
+
+            <div class="input-group">
+              <label for="select-calib-region">対応エリア:</label>
+              <select id="select-calib-region" class="form-select">
+                <option value="full_court">コート全体の4隅</option>
+                <option value="left_half">左ハーフコートの4隅</option>
+                <option value="right_half">右ハーフコートの4隅</option>
+                <option value="center_zone">中央エリア（ハーフライン周辺）</option>
+              </select>
+            </div>
+
+            <div class="calib-dst-wrap">
+              <canvas id="calib-pitch-canvas"></canvas>
+            </div>
+
+            <div class="range-settings-box">
+              <div class="range-row">
+                <label for="input-start-sec">開始 (秒):</label>
+                <input type="number" id="input-start-sec" class="form-input form-input-sm" min="0" step="0.5" value="0" />
+                <label for="input-end-sec">終了 (秒):</label>
+                <input type="number" id="input-end-sec" class="form-input form-input-sm" min="1" step="0.5" value="10" />
+              </div>
+
+              <div class="range-row">
+                <label for="select-ai-model">AIモデル:</label>
+                <select id="select-ai-model" class="form-select form-select-sm">
+                  <option value="lite0" selected>標準・高速 (5対5・ミニゲーム向き)</option>
+                  <option value="lite2">高精度 (広いコート・少し遠い選手向き)</option>
+                </select>
+              </div>
+
+              <div class="range-row">
+                <label for="select-sample-fps">間隔:</label>
+                <select id="select-sample-fps" class="form-select form-select-sm">
+                  <option value="4">サクサク (4 FPS)</option>
+                  <option value="6" selected>標準 (6 FPS)</option>
+                  <option value="10">なめらか (10 FPS)</option>
+                </select>
+
+                <label class="toggle-chip" title="画面を分割拡大して奥の小さい選手も検出しやすくします">
+                  <input type="checkbox" id="chk-tiled-scan" />
+                  <span>🔍 奥の選手を拡大検出</span>
+                </label>
+
+                <label class="toggle-chip">
+                  <input type="checkbox" id="chk-filter-outside" checked />
+                  <span>コート外除外</span>
+                </label>
+              </div>
+            </div>
+
+            <button id="btn-start-analyze" class="btn btn-primary btn-block btn-lg">
+              🚀 スマホ内AI解析をスタート
+            </button>
+
+            <!-- 解析進捗表示 -->
+            <div id="analyze-progress-wrap" class="progress-wrap hidden">
+              <div class="progress-bar"><div id="analyze-progress-fill" class="progress-fill"></div></div>
+              <p id="analyze-status-text" class="status-text">AIモデル準備中...</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- STEP 3: 元動画 × 2D作戦ボード 同期再生＆反省取り込みビュー -->
+      <div id="tracker-step-3" class="tracker-step-card hidden">
+        <div class="result-top-bar">
+          <div class="result-actions-left">
+            <button id="btn-back-calib" class="btn btn-secondary btn-sm">← 4点・設定を調整</button>
+            <label class="toggle-chip">
+              <input type="checkbox" id="chk-show-trail" checked />
+              <span>移動軌跡を表示</span>
+            </label>
+            <label class="toggle-chip">
+              <input type="checkbox" id="chk-show-video-markers" checked />
+              <span>動画上にマーカー表示</span>
+            </label>
+          </div>
+          <div class="result-actions-right">
+            <button id="btn-send-frame-to-board" class="btn btn-secondary btn-sm">
+              📸 今の配置を作戦ボードへ
+            </button>
+            <button id="btn-send-motion-to-board" class="btn btn-accent btn-sm">
+              📋 動き全体を作戦ボードへ取り込んで反省
+            </button>
+          </div>
+        </div>
+
+        <!-- 上下（PCでは左右）の同期デュアルビュー -->
+        <div class="dual-player-grid">
+          <!-- 元動画＋検出足元オーバーレイ -->
+          <div class="panel-card video-sync-card">
+            <h3 class="panel-title-compact">📹 元動画プレビュー</h3>
+            <div class="sync-video-container">
+              <video id="tracked-video" playsinline webkit-playsinline muted preload="auto"></video>
+              <canvas id="video-overlay-canvas"></canvas>
+            </div>
+          </div>
+
+          <!-- 2D作戦ボード変換ビュー -->
+          <div class="panel-card pitch-sync-card">
+            <h3 class="panel-title-compact">🎯 AI変換 2D作戦ボード</h3>
+            <div class="sync-pitch-container">
+              <canvas id="tracked-pitch-canvas"></canvas>
+            </div>
+          </div>
+        </div>
+
+        <!-- 同期再生コントローラー -->
+        <div class="sync-controls-card">
+          <div class="playback-row">
+            <button id="btn-sync-play" class="btn btn-primary play-main-btn">▶ 同期再生</button>
+            <div class="timeline-slider-wrap">
+              <input type="range" id="slider-sync-time" min="0" max="10" step="0.02" value="0" />
+              <div class="timeline-time-label">
+                <span id="label-sync-time">0.0s / 0.0s</span>
+              </div>
+            </div>
+            <select id="select-sync-speed" class="form-select form-select-sm">
+              <option value="0.5">0.5x スロー</option>
+              <option value="1.0" selected>1.0x 等倍</option>
+              <option value="1.5">1.5x 倍速</option>
+            </select>
+          </div>
+
+          <!-- 検出された選手のチーム色調整・表示ON/OFFチップ一覧 -->
+          <div class="detected-players-box">
+            <span class="detected-title">👕 検出選手（タップで赤/青/非表示を切替）:</span>
+            <div id="detected-players-chips" class="chips-wrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- スマホのホーム画面追加（PWA）＆共有案内モーダル -->
+  <div id="modal-pwa" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-header-between">
+        <h3>📲 スマホのアプリとして使う</h3>
+        <button id="btn-close-pwa" class="icon-btn">✕</button>
+      </div>
+      <p class="helper-text">
+        スマホのホーム画面に追加すると、普通のアプリと同じように<strong>アイコン1タップで全画面起動</strong>できます（電波のないグラウンドでも作戦ボードが使えます）。
+      </p>
+      <div style="background:var(--bg-input);border:1px solid var(--border-subtle);border-radius:10px;padding:12px;margin:10px 0;font-size:0.82rem;line-height:1.65;">
+        <strong>🍎 iPhone (Safari) の場合:</strong><br />
+        画面下の共有ボタン <strong>[↑]</strong> をタップ → <strong>「ホーム画面に追加」</strong> を選択<br /><br />
+        <strong>🤖 Android (Chrome) の場合:</strong><br />
+        右上のメニュー <strong>[⋮]</strong> をタップ → <strong>「ホーム画面に追加」</strong>（または「アプリをインストール」）を選択
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;margin-top:12px;">
+        <button id="btn-share-url" class="btn btn-primary btn-block">
+          🔗 URLをコピー / LINE等でチームに共有
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- トースト通知 -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

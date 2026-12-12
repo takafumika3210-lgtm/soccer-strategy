@@ -1,0 +1,380 @@
+/**
+ * pitch.js
+ * サッカー・フットサル2D作戦ボードの共通Canvas描画ユーティリティ
+ */
+
+export const PITCH_ASPECT = {
+  futsal: 1.72, // フットサル・5対5ミニコート（横長で見やすい比率）
+  half: 1.42,   // ハーフコート局面用
+  full: 1.56,   // 11人制フルコート
+};
+
+/**
+ * Canvasの高DPI（Retina・スマホ画面）リサイズを行い、ピッチ内の有効描画領域(rect)を返す
+ */
+export function setupResponsivePitchCanvas(canvas, pitchType = "futsal") {
+  const parentWidth = canvas.parentElement ? canvas.parentElement.clientWidth : 640;
+  const cssWidth = Math.max(280, parentWidth);
+  const aspect = PITCH_ASPECT[pitchType] || 1.65;
+  const cssHeight = Math.round(cssWidth / aspect);
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+  if (canvas.width !== Math.round(cssWidth * dpr) || canvas.height !== Math.round(cssHeight * dpr)) {
+    canvas.width = Math.round(cssWidth * dpr);
+    canvas.height = Math.round(cssHeight * dpr);
+  }
+
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const padX = Math.max(18, Math.round(cssWidth * 0.042));
+  const padY = Math.max(14, Math.round(cssHeight * 0.05));
+
+  return {
+    ctx,
+    cssWidth,
+    cssHeight,
+    rect: {
+      left: padX,
+      top: padY,
+      width: cssWidth - padX * 2,
+      height: cssHeight - padY * 2,
+    },
+  };
+}
+
+/**
+ * 正規化座標 (0..1, 0..1) -> Canvas上のCSSピクセル座標へ変換
+ */
+export function normToCanvas(nx, ny, rect) {
+  return {
+    x: rect.left + nx * rect.width,
+    y: rect.top + ny * rect.height,
+  };
+}
+
+/**
+ * Canvas上のCSSピクセル座標 -> 正規化座標 (0..1, 0..1) へ変換
+ */
+export function canvasToNorm(cx, cy, rect, clamp = true) {
+  let nx = (cx - rect.left) / rect.width;
+  let ny = (cy - rect.top) / rect.height;
+  if (clamp) {
+    nx = Math.max(-0.03, Math.min(1.03, nx));
+    ny = Math.max(-0.03, Math.min(1.03, ny));
+  }
+  return { x: nx, y: ny };
+}
+
+/**
+ * サッカー・フットサルコート背景と白線を描画する
+ */
+export function drawPitchBackground(ctx, cssWidth, cssHeight, rect, pitchType = "futsal") {
+  // 外周の濃い芝生ベース
+  ctx.fillStyle = "#0e512d";
+  ctx.fillRect(0, 0, cssWidth, cssHeight);
+
+  // コート内の芝生ストライプ模様
+  const stripeCount = pitchType === "half" ? 6 : 10;
+  const stripeW = rect.width / stripeCount;
+  for (let i = 0; i < stripeCount; i++) {
+    ctx.fillStyle = i % 2 === 0 ? "#156d3d" : "#126136";
+    ctx.fillRect(rect.left + i * stripeW, rect.top, stripeW + 0.5, rect.height);
+  }
+
+  // 白線の共通スタイル
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.86)";
+  ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+
+  const { left, top, width: w, height: h } = rect;
+  const midX = left + w * 0.5;
+  const midY = top + h * 0.5;
+
+  // 外枠（タッチライン・ゴールライン）
+  ctx.strokeRect(left, top, w, h);
+
+  if (pitchType === "futsal") {
+    // ハーフウェーライン＆センターサークル
+    ctx.beginPath();
+    ctx.moveTo(midX, top);
+    ctx.lineTo(midX, top + h);
+    ctx.stroke();
+
+    const centerR = h * 0.16;
+    ctx.beginPath();
+    ctx.arc(midX, midY, centerR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    drawSpot(ctx, midX, midY, 3);
+
+    // 左右ゴール＆フットサルペナルティエリア（扇形＋直線）
+    const goalH = h * 0.19;
+    const goalDepth = Math.max(8, left * 0.48);
+    ctx.strokeRect(left - goalDepth, midY - goalH / 2, goalDepth, goalH);
+    ctx.strokeRect(left + w, midY - goalH / 2, goalDepth, goalH);
+
+    const penR = h * 0.28;
+    // 左ペナルティエリア
+    ctx.beginPath();
+    ctx.arc(left, midY, penR, -Math.PI * 0.5, Math.PI * 0.5);
+    ctx.stroke();
+    // 右ペナルティエリア
+    ctx.beginPath();
+    ctx.arc(left + w, midY, penR, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.stroke();
+
+    // PKマーク・第2PKマーク
+    drawSpot(ctx, left + w * 0.15, midY, 2.5);
+    drawSpot(ctx, left + w * 0.25, midY, 2.5);
+    drawSpot(ctx, left + w * 0.85, midY, 2.5);
+    drawSpot(ctx, left + w * 0.75, midY, 2.5);
+  } else if (pitchType === "half") {
+    // 左側にゴールがあるハーフコート拡大レイアウト（右側がハーフライン）
+    const goalH = h * 0.18;
+    const goalDepth = Math.max(8, left * 0.5);
+    ctx.strokeRect(left - goalDepth, midY - goalH / 2, goalDepth, goalH);
+
+    // ペナルティエリア
+    const penW = w * 0.32;
+    const penH = h * 0.62;
+    ctx.strokeRect(left, midY - penH / 2, penW, penH);
+
+    // ゴールエリア
+    const gaW = w * 0.11;
+    const gaH = h * 0.30;
+    ctx.strokeRect(left, midY - gaH / 2, gaW, gaH);
+
+    // PKスポット＆ペナルティアーク
+    const pkX = left + w * 0.215;
+    drawSpot(ctx, pkX, midY, 3);
+    ctx.beginPath();
+    ctx.arc(pkX, midY, h * 0.15, -0.64, 0.64);
+    ctx.stroke();
+
+    // 右端（ハーフライン側）のセンターサークル半円
+    ctx.beginPath();
+    ctx.arc(left + w, midY, h * 0.18, Math.PI * 0.5, Math.PI * 1.5);
+    ctx.stroke();
+  } else {
+    // 11人制フルコート
+    ctx.beginPath();
+    ctx.moveTo(midX, top);
+    ctx.lineTo(midX, top + h);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(midX, midY, h * 0.145, 0, Math.PI * 2);
+    ctx.stroke();
+    drawSpot(ctx, midX, midY, 3);
+
+    const goalH = h * 0.14;
+    const goalDepth = Math.max(7, left * 0.45);
+    ctx.strokeRect(left - goalDepth, midY - goalH / 2, goalDepth, goalH);
+    ctx.strokeRect(left + w, midY - goalH / 2, goalDepth, goalH);
+
+    const penW = w * 0.16;
+    const penH = h * 0.58;
+    ctx.strokeRect(left, midY - penH / 2, penW, penH);
+    ctx.strokeRect(left + w - penW, midY - penH / 2, penW, penH);
+
+    const gaW = w * 0.055;
+    const gaH = h * 0.27;
+    ctx.strokeRect(left, midY - gaH / 2, gaW, gaH);
+    ctx.strokeRect(left + w - gaW, midY - gaH / 2, gaW, gaH);
+
+    const pkOffset = w * 0.11;
+    drawSpot(ctx, left + pkOffset, midY, 2.5);
+    drawSpot(ctx, left + w - pkOffset, midY, 2.5);
+
+    // ペナルティアーク
+    ctx.beginPath();
+    ctx.arc(left + pkOffset, midY, h * 0.14, -0.65, 0.65);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(left + w - pkOffset, midY, h * 0.14, Math.PI - 0.65, Math.PI + 0.65);
+    ctx.stroke();
+  }
+}
+
+function drawSpot(ctx, x, y, r = 3) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+/**
+ * 選手トークン（駒）を描画する
+ */
+export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = false, alpha = 1.0) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+
+  // 選択中リング
+  if (isSelected) {
+    ctx.beginPath();
+    ctx.arc(x, y, radius + 5, 0, Math.PI * 2);
+    ctx.strokeStyle = "#fde047";
+    ctx.lineWidth = 3;
+    ctx.stroke();
+  }
+
+  // ドロップシャドウ
+  ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetY = 2;
+
+  // 本体カラー
+  const fillGrad = ctx.createRadialGradient(
+    x - radius * 0.3,
+    y - radius * 0.3,
+    radius * 0.1,
+    x,
+    y,
+    radius
+  );
+  if (team === "A") {
+    fillGrad.addColorStop(0, "#f87171");
+    fillGrad.addColorStop(1, "#dc2626");
+  } else {
+    fillGrad.addColorStop(0, "#60a5fa");
+    fillGrad.addColorStop(1, "#2563eb");
+  }
+
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = fillGrad;
+  ctx.fill();
+
+  // 白い縁取り
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 2.2;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+
+  // 背番号・名前テキスト
+  if (label) {
+    const str = String(label);
+    const fontSize = str.length >= 3 ? Math.max(9, radius * 0.66) : Math.max(11, radius * 0.92);
+    ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillStyle = "#ffffff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(str, x, y + 0.5);
+  }
+
+  ctx.restore();
+}
+
+/**
+ * サッカーボールトークンを描画する
+ */
+export function drawBallToken(ctx, x, y, radius, isSelected = false) {
+  ctx.save();
+
+  if (isSelected) {
+    ctx.beginPath();
+    ctx.arc(x, y, radius + 4, 0, Math.PI * 2);
+    ctx.strokeStyle = "#fde047";
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  }
+
+  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
+  ctx.shadowBlur = 5;
+  ctx.shadowOffsetY = 2;
+
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = "#fef08a";
+  ctx.fill();
+
+  ctx.shadowColor = "transparent";
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = "#1e293b";
+  ctx.stroke();
+
+  // 中央の五角形模様でボールらしさを表現
+  ctx.beginPath();
+  const innerR = radius * 0.46;
+  for (let i = 0; i < 5; i++) {
+    const angle = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+    const px = x + Math.cos(angle) * innerR;
+    const py = y + Math.sin(angle) * innerR;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+  ctx.fillStyle = "#0f172a";
+  ctx.fill();
+
+  ctx.restore();
+}
+
+/**
+ * 矢印やフリーハンド描画オブジェクトを描画する
+ * drawing: { type: "pass" | "run" | "free", points: [{x, y}, ...] } (正規化座標)
+ */
+export function drawTacticalStroke(ctx, drawing, rect) {
+  if (!drawing || !drawing.points || drawing.points.length < 2) return;
+  ctx.save();
+
+  const pts = drawing.points.map((p) => normToCanvas(p.x, p.y, rect));
+
+  if (drawing.type === "pass") {
+    const start = pts[0];
+    const end = pts[pts.length - 1];
+    ctx.strokeStyle = "#fde047";
+    ctx.fillStyle = "#fde047";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+    drawArrowHead(ctx, start.x, start.y, end.x, end.y, 11);
+  } else if (drawing.type === "run") {
+    const start = pts[0];
+    const end = pts[pts.length - 1];
+    ctx.strokeStyle = "#f8fafc";
+    ctx.fillStyle = "#f8fafc";
+    ctx.lineWidth = 2.6;
+    ctx.setLineDash([7, 5]);
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    ctx.lineTo(end.x, end.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    drawArrowHead(ctx, start.x, start.y, end.x, end.y, 10);
+  } else if (drawing.type === "free") {
+    ctx.strokeStyle = "rgba(251, 191, 36, 0.88)";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    pts.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+export function drawArrowHead(ctx, x1, y1, x2, y2, size = 10) {
+  const angle = Math.atan2(y2 - y1, x2 - x1);
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(
+    x2 - size * Math.cos(angle - Math.PI / 6),
+    y2 - size * Math.sin(angle - Math.PI / 6)
+  );
+  ctx.lineTo(
+    x2 - size * Math.cos(angle + Math.PI / 6),
+    y2 - size * Math.sin(angle + Math.PI / 6)
+  );
+  ctx.closePath();
+  ctx.fill();
+}
