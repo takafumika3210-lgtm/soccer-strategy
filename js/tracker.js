@@ -13,8 +13,13 @@ import {
   drawBallToken,
   normToCanvas,
   canvasToNorm,
-} from "./pitch.js";
-import { BrowserVisionEngine, loadVideoElementSafe, seekVideoTo } from "./vision_engine.js";
+} from "./pitch.js?v=2.2";
+import {
+  BrowserVisionEngine,
+  createInViewportHiddenVideo,
+  loadVideoElementSafe,
+  seekVideoTo,
+} from "./vision_engine.js?v=2.2";
 
 const POINT_LABELS = ["①左奥", "②右奥", "③右手前", "④左手前"];
 const POINT_COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6"];
@@ -229,11 +234,16 @@ export class VideoTrackerController {
     const progFill = document.getElementById("upload-progress-fill");
     const statusTxt = document.getElementById("upload-status-text");
 
+    const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
     progWrap.classList.remove("hidden");
-    progFill.style.width = "40%";
-    statusTxt.textContent = "スマホ内で動画を読み込み中（通信量はかかりません）...";
+    progFill.style.width = "35%";
+    statusTxt.textContent = `スマホ内で読み込み中: ${file.name} (${sizeMB} MB)...`;
 
     try {
+      if (file.size === 0) {
+        throw new Error("動画のデータが空（0バイト）です。iCloud等のクラウド上にある場合は端末にダウンロードしてから選択してください。");
+      }
+
       if (this.videoObjectUrl) {
         URL.revokeObjectURL(this.videoObjectUrl);
       }
@@ -247,25 +257,11 @@ export class VideoTrackerController {
       const objUrl = URL.createObjectURL(file);
       this.videoObjectUrl = objUrl;
 
-      // iOS SafariはDOM外やdisplay:noneのvideoを自動ロードしないため1px不可視要素としてDOMに配置
-      const vid = document.createElement("video");
-      vid.style.position = "fixed";
-      vid.style.left = "-9999px";
-      vid.style.top = "0";
-      vid.style.width = "1px";
-      vid.style.height = "1px";
-      vid.style.opacity = "0.001";
-      vid.style.pointerEvents = "none";
-      vid.muted = true;
-      vid.defaultMuted = true;
-      vid.playsInline = true;
-      vid.setAttribute("muted", "");
-      vid.setAttribute("playsinline", "");
-      vid.setAttribute("webkit-playsinline", "true");
-      vid.preload = "metadata";
-      document.body.appendChild(vid);
+      const vid = createInViewportHiddenVideo();
 
-      await loadVideoElementSafe(vid, objUrl, 60000);
+      await loadVideoElementSafe(vid, objUrl, 60000, (elapsedSec) => {
+        statusTxt.textContent = `動画デコーダー準備中: ${file.name} (${sizeMB} MB) - ${elapsedSec}秒経過...`;
+      });
 
       this.previewVideoEl = vid;
       const dur = Math.max(0.5, vid.duration || 12);

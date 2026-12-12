@@ -4,8 +4,8 @@
  * - Service Worker登録 ＆ スマホのホーム画面追加（PWAインストール）・URL共有サポート
  */
 
-import { TacticalBoardController } from "./board.js";
-import { VideoTrackerController } from "./tracker.js";
+import { TacticalBoardController } from "./board.js?v=2.2";
+import { VideoTrackerController } from "./tracker.js?v=2.2";
 
 function showToast(message, isError = false) {
   const container = document.getElementById("toast-container");
@@ -23,12 +23,22 @@ function showToast(message, isError = false) {
   }, 3400);
 }
 
-// PWA Service Worker の登録
+// PWA Service Worker の登録と旧バグキャッシュの即時強制更新
 if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("./sw.js").catch(() => {
+  window.addEventListener("load", async () => {
+    try {
+      const reg = await navigator.serviceWorker.register("./sw.js?v=2.2", { updateViaCache: "none" });
+      await reg.update();
+    } catch (_) {
       // file:// 等で開かれた場合はスキップ
-    });
+    }
+  });
+
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!sessionStorage.getItem("soccer_sw_v3_updated")) {
+      sessionStorage.setItem("soccer_sw_v3_updated", "1");
+      window.location.reload();
+    }
   });
 }
 

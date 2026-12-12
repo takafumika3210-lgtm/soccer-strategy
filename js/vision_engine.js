@@ -383,23 +383,8 @@ export class BrowserVisionEngine {
       if (onProgress) onProgress(4, msg);
     });
 
-    // 解析専用の動画要素を生成（iOS SafariはDOM外やdisplay:noneだとデコードが止まるため1px不可視要素としてDOMに配置）
-    const video = document.createElement("video");
-    video.style.position = "fixed";
-    video.style.left = "-9999px";
-    video.style.top = "0";
-    video.style.width = "1px";
-    video.style.height = "1px";
-    video.style.opacity = "0.001";
-    video.style.pointerEvents = "none";
-    video.muted = true;
-    video.defaultMuted = true;
-    video.playsInline = true;
-    video.setAttribute("muted", "");
-    video.setAttribute("playsinline", "");
-    video.setAttribute("webkit-playsinline", "true");
-    video.preload = "metadata";
-    document.body.appendChild(video);
+    // 解析専用の動画要素を生成（モバイルブラウザが画面外要素のデコードを止めないようビューポート内に微小配置）
+    const video = createInViewportHiddenVideo();
 
     try {
       await loadVideoElementSafe(video, videoFileUrl, 60000);
@@ -805,42 +790,108 @@ export class BrowserVisionEngine {
 }
 
 /**
- * iPhone Safari / Android Chrome で動画メタデータ読み込み＆デコーダー起動を確実に行うヘルパー
- * （iOS Safariは未アタッチ要素や preload="auto" のみの loadeddata を発火しないため、
- *   loadedmetadata + load() + 一瞬のミュート再生/停止で確実にフレーム描画可能にする）
+ * モバイルブラウザ（iOS Safari / Android Chrome）が「画面外メディア」と判定して
+ * ハードウェアデコーダーを停止するのを防ぐため、ビューポート内右下に2pxの透明要素として配置する
  */
-export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000) {
+export function createInViewportHiddenVideo() {
+  const video = document.createElement("video");
+  video.style.position = "fixed";
+  video.style.right = "0";
+  video.style.bottom = "0";
+  video.style.width = "2px";
+  video.style.height = "2px";
+  video.style.opacity = "0.01";
+  video.style.pointerEvents = "none";
+  video.style.zIndex = "-1";
+  video.muted = true;
+  video.defaultMuted = true;
+  video.playsInline = true;
+  video.setAttribute("muted", "");
+  video.setAttribute("playsinline", "");
+  video.setAttribute("webkit-playsinline", "true");
+  video.preload = "auto";
+  document.body.appendChild(video);
+  return video;
+}
+
+/**
+ * iPhone Safari / Android Chrome で動画メタデータ読み込み＆デコーダー起動を確実に行うヘルパー
+ * イベント取りこぼし対策として 150ms ごとの readyState ポーリングも併用する
+ */
+export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000, onTick = null) {
   await new Promise((resolve, reject) => {
     let settled = false;
+    const startTime = Date.now();
+
     const cleanup = () => {
       clearTimeout(timer);
+      clearInterval(poller);
       video.removeEventListener("loadedmetadata", onReady);
       video.removeEventListener("loadeddata", onReady);
       video.removeEventListener("canplay", onReady);
+      video.removeEventListener("durationchange", onDurationCheck);
+      video.removeEventListener("resize", onDurationCheck);
       video.removeEventListener("error", onErr);
     };
+
     const onReady = () => {
       if (settled) return;
       settled = true;
       cleanup();
       resolve();
     };
+
+    const onDurationCheck = () => {
+      if (video.readyState >= 1 || video.videoWidth > 0 || (Number.isFinite(video.duration) && video.duration > 0)) {
+        onReady();
+      }
+    };
+
     const onErr = () => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error("この動画形式はブラウザで再生できませんでした（標準のMP4/MOV形式をお試しください）"));
+      const code = video.error ? video.error.code : 0;
+      const reasonMap = {
+        1: "読み込みが中断されました",
+        2: "データ読み取りエラーが発生しました",
+        3: "動画のデコードに失敗しました（特殊なコーデックの可能性があります）",
+        4: "このブラウザが対応していない動画形式です（H.264 MP4形式をお試しください）",
+      };
+      reject(new Error(reasonMap[code] || "動画の読み込みエラーが発生しました"));
     };
+
+    const poller = setInterval(() => {
+      if (video.error) {
+        onErr();
+        return;
+      }
+      if (video.readyState >= 1 || video.videoWidth > 0 || (Number.isFinite(video.duration) && video.duration > 0)) {
+        onReady();
+        return;
+      }
+      if (onTick) {
+        const elapsed = ((Date.now() - startTime) / 1000).toFixed(0);
+        onTick(elapsed, video.readyState, video.networkState);
+      }
+    }, 150);
+
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
       cleanup();
-      reject(new Error("動画の読み込みがタイムアウトしました（動画が非常に大きいか非対応形式の可能性があります）"));
+      reject(
+        new Error(
+          `動画の読み込みがタイムアウトしました (state:${video.readyState}/net:${video.networkState})。一旦ページを再読み込みするか、標準カメラの短い動画でお試しください。`
+        )
+      );
     }, timeoutMs);
 
     video.addEventListener("loadedmetadata", onReady);
     video.addEventListener("loadeddata", onReady);
     video.addEventListener("canplay", onReady);
+    video.addEventListener("durationchange", onDurationCheck);
+    video.addEventListener("resize", onDurationCheck);
     video.addEventListener("error", onErr);
 
     video.src = srcUrl;
@@ -850,7 +901,10 @@ export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000) {
   // iOS Safari でデコーダーを起こし、drawImage が黒画面にならないようにする
   try {
     video.muted = true;
-    await video.play();
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      await Promise.race([playPromise, new Promise((r) => setTimeout(r, 800))]);
+    }
     video.pause();
   } catch (_) {
     // 自動再生が制限された環境でも後続の seekVideoTo でフレーム展開される

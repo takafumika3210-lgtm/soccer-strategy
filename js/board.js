@@ -12,7 +12,7 @@ import {
   drawArrowHead,
   normToCanvas,
   canvasToNorm,
-} from "./pitch.js";
+} from "./pitch.js?v=2.2";
 
 const STORAGE_KEY = "soccer_tactical_board_v1";
 

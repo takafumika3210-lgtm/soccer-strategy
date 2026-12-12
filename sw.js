@@ -1,22 +1,7 @@
-// Service Worker: オフライン起動および高速キャッシュ対応
-const CACHE_NAME = "soccer-tactical-pwa-v2";
-const CORE_ASSETS = [
-  "./",
-  "./index.html",
-  "./manifest.json",
-  "./icons/icon.svg",
-  "./css/styles.css",
-  "./js/app.js",
-  "./js/pitch.js",
-  "./js/board.js",
-  "./js/tracker.js",
-  "./js/vision_engine.js"
-];
+// Service Worker v3: blob: URLや動画Rangeリクエストへの干渉を完全防止
+const CACHE_NAME = "soccer-tactical-pwa-v3";
 
-self.addEventListener("install", (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(CORE_ASSETS))
-  );
+self.addEventListener("install", () => {
   self.skipWaiting();
 });
 
@@ -31,18 +16,34 @@ self.addEventListener("activate", (event) => {
           return null;
         })
       )
-    )
+    ).then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
+
+  let url;
+  try {
+    url = new URL(event.request.url);
+  } catch (_) {
+    return;
+  }
+
+  // blob: や data: などのローカル動画URLは絶対にインターセプトしない（Safari/モバイル動画ハング防止）
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+
+  // 外部CDN（MediaPipe等）はブラウザ標準通信に任せる
+  if (url.origin !== self.location.origin) return;
+
+  // 動画・音声の Range リクエストは絶対にインターセプトしない（WebKit Bug回避）
+  if (event.request.headers.has("range")) return;
+  if (event.request.destination === "video" || event.request.destination === "audio") return;
+
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-cache" })
       .then((response) => {
-        // 同一オリジンの静的アセットは最新をキャッシュ更新
-        if (response && response.status === 200 && event.request.url.startsWith(self.location.origin)) {
+        if (response && response.status === 200) {
           const cloned = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, cloned));
         }
