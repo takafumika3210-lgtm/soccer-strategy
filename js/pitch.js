@@ -11,24 +11,47 @@ export const PITCH_ASPECT = {
 
 /**
  * Canvasの高DPI（Retina・スマホ画面）リサイズを行い、ピッチ内の有効描画領域(rect)を返す
+ * ※ canvas.width (DPR倍) が親要素の intrinsic width を押し広げる無限膨張バグを防ぐため、
+ *    親ラッパー幅・ビューポート幅・ビューポート高さのすべてに収まるよう style.width/height を明示固定する
  */
 export function setupResponsivePitchCanvas(canvas, pitchType = "futsal") {
-  const parentWidth = canvas.parentElement ? canvas.parentElement.clientWidth : 640;
-  const cssWidth = Math.max(280, parentWidth);
+  const wrapper = canvas.parentElement;
+  // 一旦 canvas 自体の幅影響を排除して親コンテナの純粋な利用可能幅を計測
+  const viewportMaxW = Math.max(260, (window.innerWidth || 375) - 32);
+  let availWidth = wrapper ? wrapper.clientWidth : viewportMaxW;
+  if (!availWidth || availWidth > viewportMaxW) {
+    availWidth = viewportMaxW;
+  }
+
   const aspect = PITCH_ASPECT[pitchType] || 1.65;
-  const cssHeight = Math.round(cssWidth / aspect);
+  let cssWidth = Math.max(240, availWidth);
+  let cssHeight = Math.round(cssWidth / aspect);
+
+  // スマホ横持ちや小さい画面で縦方向が画面からはみ出さないよう、画面高さの62%以内にアスペクト比維持で縮小フィット
+  const viewportMaxH = Math.max(180, Math.round((window.innerHeight || 667) * 0.62));
+  if (cssHeight > viewportMaxH) {
+    cssHeight = viewportMaxH;
+    cssWidth = Math.round(cssHeight * aspect);
+  }
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-  if (canvas.width !== Math.round(cssWidth * dpr) || canvas.height !== Math.round(cssHeight * dpr)) {
-    canvas.width = Math.round(cssWidth * dpr);
-    canvas.height = Math.round(cssHeight * dpr);
+  const targetPixelW = Math.round(cssWidth * dpr);
+  const targetPixelH = Math.round(cssHeight * dpr);
+
+  // CSS上の表示サイズを明示固定（これによりDPR倍の内部ピクセル数がレイアウト幅を押し広げるのを完全に防ぐ）
+  canvas.style.width = `${cssWidth}px`;
+  canvas.style.height = `${cssHeight}px`;
+
+  if (canvas.width !== targetPixelW || canvas.height !== targetPixelH) {
+    canvas.width = targetPixelW;
+    canvas.height = targetPixelH;
   }
 
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-  const padX = Math.max(18, Math.round(cssWidth * 0.042));
-  const padY = Math.max(14, Math.round(cssHeight * 0.05));
+  const padX = Math.max(14, Math.round(cssWidth * 0.042));
+  const padY = Math.max(10, Math.round(cssHeight * 0.05));
 
   return {
     ctx,

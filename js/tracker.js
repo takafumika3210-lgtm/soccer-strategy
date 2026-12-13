@@ -14,14 +14,14 @@ import {
   normToCanvas,
   canvasToNorm,
   resolveTeamTheme,
-} from "./pitch.js?v=2.4";
+} from "./pitch.js?v=2.5";
 import {
   BrowserVisionEngine,
   classifyPlayersByBibMode,
   createInViewportHiddenVideo,
   loadVideoElementSafe,
   seekVideoTo,
-} from "./vision_engine.js?v=2.4";
+} from "./vision_engine.js?v=2.5";
 
 const POINT_LABELS = ["①左奥", "②右奥", "③右手前", "④左手前"];
 const POINT_COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6"];
@@ -381,14 +381,28 @@ export class VideoTrackerController {
     const canvas = this.calibVideoCanvas;
     if (!canvas || canvas.offsetParent === null || !this.hasCalibFrame) return;
 
-    const parentW = canvas.parentElement.clientWidth || 560;
+    const viewportMaxW = Math.max(240, (window.innerWidth || 375) - 32);
+    let availW = canvas.parentElement ? canvas.parentElement.clientWidth : viewportMaxW;
+    if (!availW || availW > viewportMaxW) {
+      availW = viewportMaxW;
+    }
+
     const imgW = this.calibFrameCanvas.width;
     const imgH = this.calibFrameCanvas.height;
     const imgAspect = imgW / Math.max(1, imgH);
-    const cssW = Math.max(260, parentW);
-    const cssH = Math.round(cssW / imgAspect);
+    let cssW = Math.max(220, availW);
+    let cssH = Math.round(cssW / imgAspect);
+
+    // 縦撮り動画（9:16）などでも画面高さの56%以内に自動フィットさせて全体が一目で見えるようにする
+    const viewportMaxH = Math.max(200, Math.round((window.innerHeight || 667) * 0.56));
+    if (cssH > viewportMaxH) {
+      cssH = viewportMaxH;
+      cssW = Math.round(cssH * imgAspect);
+    }
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
     canvas.width = Math.round(cssW * dpr);
     canvas.height = Math.round(cssH * dpr);
 
@@ -1075,8 +1089,8 @@ export class VideoTrackerController {
     drawPitchBackground(ctx, cssWidth, cssHeight, rect, "futsal");
 
     const sampled = this._samplePositionsAtTime(timeSec);
-    const tokenR = Math.max(12, Math.min(20, Math.round(cssWidth * 0.023)));
-    const ballR = Math.max(10, Math.round(tokenR * 0.74));
+    const tokenR = Math.max(10, Math.min(20, Math.round(cssWidth * 0.028)));
+    const ballR = Math.max(9, Math.round(tokenR * 0.74));
 
     if (this.showTrail) {
       const fps = this.analysisResult.video.sample_fps || 8;

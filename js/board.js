@@ -13,7 +13,7 @@ import {
   normToCanvas,
   canvasToNorm,
   resolveTeamTheme,
-} from "./pitch.js?v=2.4";
+} from "./pitch.js?v=2.5";
 
 const STORAGE_KEY = "soccer_tactical_board_v1";
 
@@ -642,7 +642,7 @@ export class TacticalBoardController {
   }
 
   _getTokenRadius(cssWidth) {
-    return Math.max(13, Math.min(22, Math.round(cssWidth * 0.024)));
+    return Math.max(11, Math.min(21, Math.round(cssWidth * 0.029)));
   }
 
   _onPointerDown(e) {
