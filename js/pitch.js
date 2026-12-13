@@ -205,12 +205,43 @@ function drawSpot(ctx, x, y, r = 3) {
   ctx.fill();
 }
 
+export const BIB_COLOR_THEMES = {
+  red:    { light: "#f87171", dark: "#dc2626", text: "#ffffff", border: "#ffffff", stroke: "rgba(248, 113, 113, 0.65)", name: "赤" },
+  blue:   { light: "#60a5fa", dark: "#2563eb", text: "#ffffff", border: "#ffffff", stroke: "rgba(96, 165, 250, 0.65)", name: "青" },
+  yellow: { light: "#fef08a", dark: "#eab308", text: "#0f172a", border: "#1e293b", stroke: "rgba(250, 204, 21, 0.75)", name: "黄ビブス" },
+  orange: { light: "#fdba74", dark: "#ea580c", text: "#ffffff", border: "#ffffff", stroke: "rgba(251, 146, 60, 0.72)", name: "オレンジ" },
+  pink:   { light: "#f472b6", dark: "#db2777", text: "#ffffff", border: "#ffffff", stroke: "rgba(244, 114, 182, 0.72)", name: "ピンク" },
+  green:  { light: "#d9f99d", dark: "#65a30d", text: "#0f172a", border: "#0f172a", stroke: "rgba(190, 242, 100, 0.75)", name: "蛍光緑" },
+  cyan:   { light: "#67e8f9", dark: "#0891b2", text: "#0f172a", border: "#ffffff", stroke: "rgba(34, 211, 238, 0.72)", name: "水色" },
+  white:  { light: "#ffffff", dark: "#cbd5e1", text: "#0f172a", border: "#1e293b", stroke: "rgba(241, 245, 249, 0.75)", name: "白" },
+  black:  { light: "#475569", dark: "#0f172a", text: "#ffffff", border: "#e2e8f0", stroke: "rgba(148, 163, 184, 0.65)", name: "黒/濃色" },
+};
+
+export function resolveTeamTheme(team, colorKey = null) {
+  if (colorKey && BIB_COLOR_THEMES[colorKey]) {
+    return BIB_COLOR_THEMES[colorKey];
+  }
+  return team === "A" ? BIB_COLOR_THEMES.red : BIB_COLOR_THEMES.blue;
+}
+
 /**
- * 選手トークン（駒）を描画する
+ * 選手トークン（駒）を描画する（ビブスカラー対応）
  */
-export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = false, alpha = 1.0) {
+export function drawPlayerToken(
+  ctx,
+  x,
+  y,
+  radius,
+  team,
+  label,
+  isSelected = false,
+  alpha = 1.0,
+  colorKey = null
+) {
   ctx.save();
   ctx.globalAlpha = alpha;
+
+  const theme = resolveTeamTheme(team, colorKey);
 
   // 選択中リング
   if (isSelected) {
@@ -222,11 +253,11 @@ export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = fal
   }
 
   // ドロップシャドウ
-  ctx.shadowColor = "rgba(0, 0, 0, 0.45)";
+  ctx.shadowColor = "rgba(0, 0, 0, 0.48)";
   ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 2;
 
-  // 本体カラー
+  // 本体カラー（ビブス色グラデーション）
   const fillGrad = ctx.createRadialGradient(
     x - radius * 0.3,
     y - radius * 0.3,
@@ -235,23 +266,18 @@ export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = fal
     y,
     radius
   );
-  if (team === "A") {
-    fillGrad.addColorStop(0, "#f87171");
-    fillGrad.addColorStop(1, "#dc2626");
-  } else {
-    fillGrad.addColorStop(0, "#60a5fa");
-    fillGrad.addColorStop(1, "#2563eb");
-  }
+  fillGrad.addColorStop(0, theme.light);
+  fillGrad.addColorStop(1, theme.dark);
 
   ctx.beginPath();
   ctx.arc(x, y, radius, 0, Math.PI * 2);
   ctx.fillStyle = fillGrad;
   ctx.fill();
 
-  // 白い縁取り
+  // 縁取り（芝生の上でも蛍光緑や黄色ビブスが埋もれないようテーマ別の縁色を使用）
   ctx.shadowColor = "transparent";
   ctx.lineWidth = 2.2;
-  ctx.strokeStyle = "#ffffff";
+  ctx.strokeStyle = theme.border;
   ctx.stroke();
 
   // 背番号・名前テキスト
@@ -259,7 +285,7 @@ export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = fal
     const str = String(label);
     const fontSize = str.length >= 3 ? Math.max(9, radius * 0.66) : Math.max(11, radius * 0.92);
     ctx.font = `700 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-    ctx.fillStyle = "#ffffff";
+    ctx.fillStyle = theme.text;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
     ctx.fillText(str, x, y + 0.5);
@@ -269,36 +295,68 @@ export function drawPlayerToken(ctx, x, y, radius, team, label, isSelected = fal
 }
 
 /**
- * サッカーボールトークンを描画する
+ * サッカーボールトークン（一目で分かる白黒サッカーボール⚽マーク）を描画する
  */
 export function drawBallToken(ctx, x, y, radius, isSelected = false) {
+  const r = Math.max(9, radius);
   ctx.save();
 
   if (isSelected) {
     ctx.beginPath();
-    ctx.arc(x, y, radius + 4, 0, Math.PI * 2);
+    ctx.arc(x, y, r + 4.5, 0, Math.PI * 2);
     ctx.strokeStyle = "#fde047";
-    ctx.lineWidth = 2.5;
+    ctx.lineWidth = 2.8;
     ctx.stroke();
   }
 
-  ctx.shadowColor = "rgba(0, 0, 0, 0.55)";
-  ctx.shadowBlur = 5;
+  // 芝生の上で浮き立つドロップシャドウ
+  ctx.shadowColor = "rgba(0, 0, 0, 0.65)";
+  ctx.shadowBlur = 6;
   ctx.shadowOffsetY = 2;
 
+  // 球体ベースの白グラデーション
+  const ballGrad = ctx.createRadialGradient(
+    x - r * 0.28,
+    y - r * 0.28,
+    r * 0.08,
+    x,
+    y,
+    r
+  );
+  ballGrad.addColorStop(0, "#ffffff");
+  ballGrad.addColorStop(0.75, "#f1f5f9");
+  ballGrad.addColorStop(1, "#cbd5e1");
+
   ctx.beginPath();
-  ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fillStyle = "#fef08a";
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = ballGrad;
   ctx.fill();
 
+  // ボール内部のサッカーボール模様（中央五角形＋縫い目＋周囲5パッチ）を円内にクリップ描画
   ctx.shadowColor = "transparent";
-  ctx.lineWidth = 2;
-  ctx.strokeStyle = "#1e293b";
-  ctx.stroke();
-
-  // 中央の五角形模様でボールらしさを表現
+  ctx.save();
   ctx.beginPath();
-  const innerR = radius * 0.46;
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.clip();
+
+  const innerR = r * 0.40;
+  const seamOuterR = r * 0.78;
+  const patchCenterR = r * 0.98;
+  const patchR = r * 0.34;
+
+  // 縫い目ライン
+  ctx.strokeStyle = "#334155";
+  ctx.lineWidth = Math.max(1.0, r * 0.10);
+  for (let i = 0; i < 5; i++) {
+    const angle = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+    ctx.beginPath();
+    ctx.moveTo(x + Math.cos(angle) * innerR, y + Math.sin(angle) * innerR);
+    ctx.lineTo(x + Math.cos(angle) * seamOuterR, y + Math.sin(angle) * seamOuterR);
+    ctx.stroke();
+  }
+
+  // 中央の黒い正五角形
+  ctx.beginPath();
   for (let i = 0; i < 5; i++) {
     const angle = -Math.PI / 2 + (i * Math.PI * 2) / 5;
     const px = x + Math.cos(angle) * innerR;
@@ -309,6 +367,26 @@ export function drawBallToken(ctx, x, y, radius, isSelected = false) {
   ctx.closePath();
   ctx.fillStyle = "#0f172a";
   ctx.fill();
+
+  // 外周5箇所の黒いパッチ（一目でサッカーボールに見える決め手）
+  for (let i = 0; i < 5; i++) {
+    const angle = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+    const cx = x + Math.cos(angle) * patchCenterR;
+    const cy = y + Math.sin(angle) * patchCenterR;
+    ctx.beginPath();
+    ctx.arc(cx, cy, patchR, 0, Math.PI * 2);
+    ctx.fillStyle = "#0f172a";
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  // ボール外周の輪郭線
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.lineWidth = 1.8;
+  ctx.strokeStyle = "#0f172a";
+  ctx.stroke();
 
   ctx.restore();
 }

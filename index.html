@@ -10,8 +10,8 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon.svg" />
-  <title>Soccer Tactical AI v2.2 - スマホ完結作戦ボード＆動画解析</title>
-  <link rel="stylesheet" href="./css/styles.css?v=2.2" />
+  <title>Soccer Tactical AI v2.3 - スマホ完結作戦ボード＆動画解析</title>
+  <link rel="stylesheet" href="./css/styles.css?v=2.3" />
 </head>
 <body>
   <!-- トップヘッダー -->
@@ -19,7 +19,7 @@
     <div class="brand">
       <span class="brand-icon">⚽</span>
       <div class="brand-text">
-        <h1>Soccer Tactical AI <span style="font-size:0.7rem;color:#34d399;font-weight:600;">v2.2</span></h1>
+        <h1>Soccer Tactical AI <span style="font-size:0.7rem;color:#34d399;font-weight:600;">v2.3</span></h1>
         <span class="brand-sub">スマホ内完結・動画AI解析 ＆ 反省作戦ボード</span>
       </div>
     </div>
@@ -291,24 +291,37 @@
               </div>
 
               <div class="range-row">
-                <label for="select-ai-model">AIモデル:</label>
+                <label for="select-bib-mode">🎽 ビブス色:</label>
+                <select id="select-bib-mode" class="form-select form-select-sm">
+                  <option value="auto" selected>自動判定（ビブス・シャツ色を自動認識）</option>
+                  <option value="yellow">黄色 / 蛍光イエロービブス</option>
+                  <option value="green">蛍光グリーン / 緑ビブス</option>
+                  <option value="orange">オレンジビブス</option>
+                  <option value="pink">ピンク / 赤ビブス</option>
+                  <option value="blue">青 / 水色ビブス</option>
+                  <option value="white">白ビブス</option>
+                </select>
+              </div>
+
+              <div class="range-row">
+                <label for="select-ai-model">AI精度:</label>
                 <select id="select-ai-model" class="form-select form-select-sm">
-                  <option value="lite0" selected>標準・高速 (5対5・ミニゲーム向き)</option>
-                  <option value="lite2">高精度 (広いコート・少し遠い選手向き)</option>
+                  <option value="lite2" selected>高精度モデル (おすすめ・遠くの選手/ボール強化)</option>
+                  <option value="lite0">高速モデル (電池節約・近距離向き)</option>
                 </select>
               </div>
 
               <div class="range-row">
                 <label for="select-sample-fps">間隔:</label>
                 <select id="select-sample-fps" class="form-select form-select-sm">
-                  <option value="4">サクサク (4 FPS)</option>
-                  <option value="6" selected>標準 (6 FPS)</option>
-                  <option value="10">なめらか (10 FPS)</option>
+                  <option value="5">高速 (5 FPS)</option>
+                  <option value="8" selected>標準・高精度 (8 FPS)</option>
+                  <option value="12">超なめらか (12 FPS)</option>
                 </select>
 
-                <label class="toggle-chip" title="画面を分割拡大して奥の小さい選手も検出しやすくします">
-                  <input type="checkbox" id="chk-tiled-scan" />
-                  <span>🔍 奥の選手を拡大検出</span>
+                <label class="toggle-chip" title="コート範囲に自動ズームし、奥の小さい選手やボールも4分割拡大スキャンで高精度に検出します">
+                  <input type="checkbox" id="chk-tiled-scan" checked />
+                  <span>🔍 拡大マルチ検出</span>
                 </label>
 
                 <label class="toggle-chip">
@@ -392,9 +405,23 @@
             </select>
           </div>
 
-          <!-- 検出された選手のチーム色調整・表示ON/OFFチップ一覧 -->
+          <!-- 検出された選手のビブス色再分類・表示ON/OFFチップ一覧 -->
           <div class="detected-players-box">
-            <span class="detected-title">👕 検出選手（タップで赤/青/非表示を切替）:</span>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+              <span class="detected-title">👕 検出選手（タップでチームA/チームB/非表示を切替）:</span>
+              <div style="display:flex;align-items:center;gap:6px;font-size:0.78rem;">
+                <label for="select-result-bib-mode" style="color:var(--text-secondary);">🎽 ビブス色切替:</label>
+                <select id="select-result-bib-mode" class="form-select form-select-sm">
+                  <option value="auto">自動判定</option>
+                  <option value="yellow">黄色 / 蛍光イエロー</option>
+                  <option value="green">蛍光グリーン / 緑</option>
+                  <option value="orange">オレンジ</option>
+                  <option value="pink">ピンク / 赤</option>
+                  <option value="blue">青 / 水色</option>
+                  <option value="white">白ビブス</option>
+                </select>
+              </div>
+            </div>
             <div id="detected-players-chips" class="chips-wrap"></div>
           </div>
         </div>
@@ -429,6 +456,6 @@
   <!-- トースト通知 -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="./js/app.js?v=2.2"></script>
+  <script type="module" src="./js/app.js?v=2.3"></script>
 </body>
 </html>

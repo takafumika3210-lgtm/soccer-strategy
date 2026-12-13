@@ -13,13 +13,15 @@ import {
   drawBallToken,
   normToCanvas,
   canvasToNorm,
-} from "./pitch.js?v=2.2";
+  resolveTeamTheme,
+} from "./pitch.js?v=2.3";
 import {
   BrowserVisionEngine,
+  classifyPlayersByBibMode,
   createInViewportHiddenVideo,
   loadVideoElementSafe,
   seekVideoTo,
-} from "./vision_engine.js?v=2.2";
+} from "./vision_engine.js?v=2.3";
 
 const POINT_LABELS = ["①左奥", "②右奥", "③右手前", "④左手前"];
 const POINT_COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6"];
@@ -203,6 +205,14 @@ export class VideoTrackerController {
     document.getElementById("btn-send-motion-to-board").addEventListener("click", () => {
       this.exportFullMotionToBoard();
     });
+
+    // 解析結果画面でのビブス色ワンタップ即時再分類
+    const resultBibSel = document.getElementById("select-result-bib-mode");
+    if (resultBibSel) {
+      resultBibSel.addEventListener("change", (e) => {
+        this.reclassifyByBibMode(e.target.value);
+      });
+    }
 
     this.trackedVideo.addEventListener("error", () => {
       this.videoPlayable = false;
@@ -581,9 +591,10 @@ export class VideoTrackerController {
       this.showToast("スマホのメモリ保護のため解析区間を最大45秒に調整しました");
     }
 
-    const sampleFps = parseFloat(document.getElementById("select-sample-fps").value) || 6;
-    const modelKey = document.getElementById("select-ai-model").value || "lite0";
+    const sampleFps = parseFloat(document.getElementById("select-sample-fps").value) || 8;
+    const modelKey = document.getElementById("select-ai-model").value || "lite2";
     const enableTiledScan = document.getElementById("chk-tiled-scan").checked;
+    const bibMode = document.getElementById("select-bib-mode").value || "auto";
     const filterOutside = document.getElementById("chk-filter-outside").checked;
 
     const btn = document.getElementById("btn-start-analyze");
@@ -594,7 +605,7 @@ export class VideoTrackerController {
     btn.disabled = true;
     progWrap.classList.remove("hidden");
     progFill.style.width = "2%";
-    statusTxt.textContent = "ブラウザ内AIを初期化中...";
+    statusTxt.textContent = "高精度AIを初期化中...";
 
     try {
       const result = await this.visionEngine.analyzeVideoInBrowser({
@@ -606,6 +617,7 @@ export class VideoTrackerController {
         sampleFps,
         modelKey,
         enableTiledScan,
+        bibMode,
         filterOutside,
         onProgress: (pct, msg) => {
           progFill.style.width = `${pct}%`;
@@ -638,6 +650,11 @@ export class VideoTrackerController {
     slider.max = endSec.toFixed(2);
     slider.value = startSec.toFixed(2);
 
+    const resultBibSel = document.getElementById("select-result-bib-mode");
+    if (resultBibSel) {
+      resultBibSel.value = res.bib_mode || "auto";
+    }
+
     this.virtualTime = startSec;
     this._buildPlayerChips();
 
@@ -646,38 +663,78 @@ export class VideoTrackerController {
     }, 80);
   }
 
+  /**
+   * AI再解析なしで、指定されたビブス色基準に基づいて全選手のチーム分けと駒色を即時更新する
+   */
+  reclassifyByBibMode(newBibMode) {
+    if (!this.analysisResult || !this.analysisResult.players || this.analysisResult.players.length === 0) return;
+
+    const players = this.analysisResult.players;
+    const stats = players.map(
+      (p) => p.bib_stat || { medianRgb: [170, 170, 170], vividRgb: [170, 170, 170], vividRatio: 0 }
+    );
+
+    const { teams, colorKeys, teamAColor, teamBColor } = classifyPlayersByBibMode(stats, newBibMode);
+    this.analysisResult.bib_mode = newBibMode;
+    this.analysisResult.team_colors = { A: teamAColor, B: teamBColor };
+
+    const counters = { A: 1, B: 1 };
+    players.forEach((p, idx) => {
+      p.team = teams[idx];
+      p.color_key = colorKeys[idx];
+      const num = counters[p.team]++;
+      p.number = num;
+      p.label = String(num);
+    });
+
+    const step2Sel = document.getElementById("select-bib-mode");
+    if (step2Sel) step2Sel.value = newBibMode;
+
+    this._buildPlayerChips();
+    this._renderSyncFrame(this.virtualTime);
+    this.showToast("ビブス色の基準でチーム分けを更新しました");
+  }
+
   _buildPlayerChips() {
     const wrap = document.getElementById("detected-players-chips");
     wrap.innerHTML = "";
     if (!this.analysisResult || this.analysisResult.players.length === 0) {
-      wrap.innerHTML = `<span class="muted-hint">選手が検出されませんでした（「高精度モデル」や「奥の選手を拡大検出」をONにして再試行してみてください）</span>`;
+      wrap.innerHTML = `<span class="muted-hint">選手が検出されませんでした（「高精度モデル」や「拡大マルチ検出」をONにして再試行してみてください）</span>`;
       return;
     }
+
+    const teamColors = this.analysisResult.team_colors || { A: "red", B: "blue" };
 
     this.analysisResult.players.forEach((p) => {
       const chip = document.createElement("button");
       const updateChipStyle = () => {
         chip.className = "player-chip";
+        const theme = resolveTeamTheme(p.team, p.color_key);
         if (!p.visible) {
           chip.classList.add("hidden-player");
-        } else if (p.team === "A") {
-          chip.classList.add("team-a");
+          chip.style.background = "";
+          chip.style.borderColor = "";
+          chip.style.color = "";
+          chip.innerHTML = `<span class="jersey-dot" style="background:${p.jersey_color}"></span>#${p.label} (非表示)`;
         } else {
-          chip.classList.add("team-b");
+          chip.style.background = "rgba(15, 23, 42, 0.85)";
+          chip.style.borderColor = theme.dark;
+          chip.style.color = "#f8fafc";
+          chip.innerHTML = `<span class="jersey-dot" style="background:${theme.light};border-color:${theme.dark};"></span>#${p.label} (${theme.name})`;
         }
-        const teamLabel = !p.visible ? "非表示" : p.team === "A" ? "赤" : "青";
-        chip.innerHTML = `<span class="jersey-dot" style="background:${p.jersey_color}"></span>#${p.label} (${teamLabel})`;
       };
 
       updateChipStyle();
       chip.addEventListener("click", () => {
         if (p.visible && p.team === "A") {
           p.team = "B";
+          p.color_key = teamColors.B;
         } else if (p.visible && p.team === "B") {
           p.visible = false;
         } else {
           p.visible = true;
           p.team = "A";
+          p.color_key = teamColors.A;
         }
         updateChipStyle();
         this._renderSyncFrame(this.virtualTime);
@@ -846,14 +903,15 @@ export class VideoTrackerController {
 
     const sampled = this._samplePositionsAtTime(timeSec);
     const tokenR = Math.max(12, Math.min(20, Math.round(cssWidth * 0.023)));
-    const ballR = Math.max(8, Math.round(tokenR * 0.62));
+    const ballR = Math.max(10, Math.round(tokenR * 0.74));
 
     if (this.showTrail) {
-      const fps = this.analysisResult.video.sample_fps || 6;
+      const fps = this.analysisResult.video.sample_fps || 8;
       const trailSteps = Math.max(3, Math.round(fps * 1.8));
       const endStep = sampled.stepIndex;
       const startStep = Math.max(0, endStep - trailSteps);
 
+      // 選手のビブス色移動軌跡
       this.analysisResult.players.forEach((p) => {
         if (!p.visible) return;
         const trailPts = [];
@@ -867,13 +925,14 @@ export class VideoTrackerController {
         }
 
         if (trailPts.length >= 2) {
+          const theme = resolveTeamTheme(p.team, p.color_key);
           ctx.save();
           ctx.beginPath();
           trailPts.forEach((tp, idx) => {
             if (idx === 0) ctx.moveTo(tp.x, tp.y);
             else ctx.lineTo(tp.x, tp.y);
           });
-          ctx.strokeStyle = p.team === "A" ? "rgba(248, 113, 113, 0.58)" : "rgba(96, 165, 250, 0.58)";
+          ctx.strokeStyle = theme.stroke;
           ctx.lineWidth = 2.6;
           ctx.lineCap = "round";
           ctx.lineJoin = "round";
@@ -881,11 +940,46 @@ export class VideoTrackerController {
           ctx.restore();
         }
       });
+
+      // サッカーボールの移動軌跡（白い点線パスライン）
+      if (this.analysisResult.ball) {
+        const ballTrail = [];
+        for (let s = startStep; s <= endStep; s++) {
+          const bpt = this.analysisResult.ball[s];
+          if (bpt) ballTrail.push(normToCanvas(bpt.x, bpt.y, rect));
+        }
+        if (sampled.ball) {
+          ballTrail.push(normToCanvas(sampled.ball.x, sampled.ball.y, rect));
+        }
+        if (ballTrail.length >= 2) {
+          ctx.save();
+          ctx.beginPath();
+          ballTrail.forEach((bp, idx) => {
+            if (idx === 0) ctx.moveTo(bp.x, bp.y);
+            else ctx.lineTo(bp.x, bp.y);
+          });
+          ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+          ctx.lineWidth = 2.2;
+          ctx.setLineDash([5, 4]);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
     }
 
     sampled.players.forEach((entry) => {
       const cp = normToCanvas(entry.x, entry.y, rect);
-      drawPlayerToken(ctx, cp.x, cp.y, tokenR, entry.player.team, entry.player.label, false, 1.0);
+      drawPlayerToken(
+        ctx,
+        cp.x,
+        cp.y,
+        tokenR,
+        entry.player.team,
+        entry.player.label,
+        false,
+        1.0,
+        entry.player.color_key
+      );
     });
 
     if (sampled.ball) {
@@ -932,26 +1026,46 @@ export class VideoTrackerController {
     sampled.players.forEach((entry) => {
       const fx = offsetX + entry.vx * drawW;
       const fy = offsetY + entry.vy * drawH;
-      const color = entry.player.team === "A" ? "#ef4444" : "#3b82f6";
+      const theme = resolveTeamTheme(entry.player.team, entry.player.color_key);
 
       ctx.save();
       ctx.beginPath();
       ctx.ellipse(fx, fy, 14, 6, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = color;
+      ctx.strokeStyle = theme.light;
       ctx.lineWidth = 2.5;
       ctx.stroke();
 
-      ctx.fillStyle = color;
+      ctx.fillStyle = theme.dark;
       ctx.beginPath();
       ctx.arc(fx, fy - 14, 9, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = "#fff";
+      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = theme.border;
+      ctx.stroke();
+
+      ctx.fillStyle = theme.text;
       ctx.font = "700 10px sans-serif";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(entry.player.label, fx, fy - 14);
       ctx.restore();
     });
+
+    // 元動画上の検出ボール位置にもサッカーボール⚽マークを表示
+    if (sampled.ball) {
+      const bvx = offsetX + sampled.ball.vx * drawW;
+      const bvy = offsetY + sampled.ball.vy * drawH;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(bvx, bvy, 14, 0, Math.PI * 2);
+      ctx.strokeStyle = "#fde047";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawBallToken(ctx, bvx, bvy, 9, false);
+      ctx.restore();
+    }
   }
 
   exportCurrentFrameToBoard() {
@@ -967,6 +1081,7 @@ export class VideoTrackerController {
       id: e.player.id,
       team: e.player.team,
       label: e.player.label,
+      colorKey: e.player.color_key || null,
     }));
 
     const positions = {};
@@ -1064,6 +1179,7 @@ export class VideoTrackerController {
       id: p.id,
       team: p.team,
       label: p.label,
+      colorKey: p.color_key || null,
     }));
 
     this.onExportToBoard({ players: roster, scenes, pitchType: "futsal" });

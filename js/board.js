@@ -12,7 +12,8 @@ import {
   drawArrowHead,
   normToCanvas,
   canvasToNorm,
-} from "./pitch.js?v=2.2";
+  resolveTeamTheme,
+} from "./pitch.js?v=2.3";
 
 const STORAGE_KEY = "soccer_tactical_board_v1";
 
@@ -259,6 +260,7 @@ export class TacticalBoardController {
       id: p.id,
       team: p.team,
       label: p.label,
+      colorKey: p.colorKey || null,
     }));
     this.scenes = scenes;
     this.currentSceneIdx = 0;
@@ -387,6 +389,7 @@ export class TacticalBoardController {
       const p = this.roster.find((item) => item.id === this.selectedTokenId);
       if (p) {
         p.team = p.team === "A" ? "B" : "A";
+        p.colorKey = null;
         this.saveToLocal();
         this._updateTokenEditorUI();
         this.render();
@@ -772,7 +775,7 @@ export class TacticalBoardController {
     if (this.scenes.length === 0) return;
 
     const tokenR = this._getTokenRadius(cssWidth);
-    const ballR = Math.max(8, Math.round(tokenR * 0.62));
+    const ballR = Math.max(10, Math.round(tokenR * 0.72));
 
     if (useInterpolated || this.isPlaying) {
       // シーン間補間アニメーション描画
@@ -795,7 +798,7 @@ export class TacticalBoardController {
         const ix = posA.x + (posB.x - posA.x) * t;
         const iy = posA.y + (posB.y - posA.y) * t;
         const cPos = normToCanvas(ix, iy, rect);
-        drawPlayerToken(ctx, cPos.x, cPos.y, tokenR, p.team, p.label, false, 1.0);
+        drawPlayerToken(ctx, cPos.x, cPos.y, tokenR, p.team, p.label, false, 1.0, p.colorKey || null);
       });
 
       // ボールの補間位置を描画
@@ -823,10 +826,11 @@ export class TacticalBoardController {
           const p2 = normToCanvas(curPos.x, curPos.y, rect);
 
           // 薄いゴーストトークン
-          drawPlayerToken(ctx, p1.x, p1.y, tokenR * 0.82, p.team, p.label, false, 0.28);
+          drawPlayerToken(ctx, p1.x, p1.y, tokenR * 0.82, p.team, p.label, false, 0.28, p.colorKey || null);
 
           // 移動ガイド点線
-          ctx.strokeStyle = p.team === "A" ? "rgba(248, 113, 113, 0.55)" : "rgba(96, 165, 250, 0.55)";
+          const theme = resolveTeamTheme(p.team, p.colorKey || null);
+          ctx.strokeStyle = theme.stroke;
           ctx.fillStyle = ctx.strokeStyle;
           ctx.lineWidth = 2;
           ctx.setLineDash([5, 4]);
@@ -869,7 +873,7 @@ export class TacticalBoardController {
       if (!pos) return;
       const cPos = normToCanvas(pos.x, pos.y, rect);
       const isSel = this.selectedTokenId === p.id;
-      drawPlayerToken(ctx, cPos.x, cPos.y, tokenR, p.team, p.label, isSel, 1.0);
+      drawPlayerToken(ctx, cPos.x, cPos.y, tokenR, p.team, p.label, isSel, 1.0, p.colorKey || null);
     });
 
     // ボールを描画

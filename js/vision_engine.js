@@ -1,11 +1,9 @@
 /**
- * vision_engine.js
- * サーバー不要・スマホブラウザ内完結の動画AI解析エンジン
- * - Google MediaPipe Tasks Vision (ObjectDetector: EfficientDet-Lite0 / Lite2)
- * - 8自由度ホモグラフィ射影変換ソルバー（部分ピボット付きガウス消去法）
- * - マルチスケールタイル推論 & NMS（遠くの小さい選手の検出力向上）
- * - 速度予測付きマルチオブジェクトトラッキング
- * - ユニフォーム色抽出（芝生マスク除外）＆ K-Means 2チーム自動分類
+ * vision_engine.js (v2.3 高精度＆ビブス色チーム分類強化版)
+ * - Google MediaPipe Tasks Vision (ObjectDetector: EfficientDet-Lite2 標準 / Lite0 切替可)
+ * - コート4点領域への自動ズームROI ＆ 遠景/近景マルチタイル拡大推論（遠くの選手・小さいボールの検出力向上）
+ * - ビブス特化カラー特徴抽出（蛍光色の芝生誤除外防止・脇の下のシャツ色混入防止）＆ ビブス色指定/自動分類
+ * - 低閾値ボール候補追跡 ＋ ゼロ位相（遅れなし）軌道スムージング
  */
 
 const MEDIAPIPE_ESM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
@@ -18,12 +16,10 @@ const MODEL_URLS = {
 
 /**
  * 4組の対応点 srcPts [[x,y]x4] -> dstPts [[u,v]x4] から 3x3 ホモグラフィ行列 H を算出する
- * @returns {number[] | null} 長さ9の配列 [h00, h01, h02, h10, h11, h12, h20, h21, 1]
  */
 export function computeHomography(srcPts, dstPts) {
   if (!srcPts || !dstPts || srcPts.length !== 4 || dstPts.length !== 4) return null;
 
-  // 8x9 拡大係数行列を構築
   const A = [];
   for (let i = 0; i < 4; i++) {
     const x = srcPts[i][0];
@@ -35,7 +31,6 @@ export function computeHomography(srcPts, dstPts) {
     A.push([0, 0, 0, x, y, 1, -v * x, -v * y, v]);
   }
 
-  // 部分ピボット選択付きガウス・ジョルダン消去法 (8変数)
   const n = 8;
   for (let col = 0; col < n; col++) {
     let pivotRow = col;
@@ -47,10 +42,7 @@ export function computeHomography(srcPts, dstPts) {
         pivotRow = row;
       }
     }
-
-    if (maxVal < 1e-11) {
-      return null; // 4点が一直線上にある等の特異行列
-    }
+    if (maxVal < 1e-11) return null;
 
     if (pivotRow !== col) {
       const tmp = A[col];
@@ -110,9 +102,25 @@ export function computeIoU(a, b) {
 }
 
 /**
- * 重複検出を統合する Non-Maximum Suppression (NMS)
+ * 小さいボックスが大きいボックスに包含されている割合（タイル分割境界での二重検出除去用）
  */
-export function applyNMS(boxes, iouThreshold = 0.48) {
+function computeContainment(a, b) {
+  const ix1 = Math.max(a.x1, b.x1);
+  const iy1 = Math.max(a.y1, b.y1);
+  const ix2 = Math.min(a.x2, b.x2);
+  const iy2 = Math.min(a.y2, b.y2);
+  const iw = Math.max(0, ix2 - ix1);
+  const ih = Math.max(0, iy2 - iy1);
+  const inter = iw * ih;
+  if (inter <= 0) return 0;
+  const minArea = Math.max(1, Math.min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1)));
+  return inter / minArea;
+}
+
+/**
+ * 重複検出およびタイル境界での部分重複を統合する Non-Maximum Suppression (NMS)
+ */
+export function applyNMS(boxes, iouThreshold = 0.45) {
   if (boxes.length <= 1) return boxes;
   const sorted = [...boxes].sort((a, b) => b.score - a.score);
   const kept = [];
@@ -120,9 +128,11 @@ export function applyNMS(boxes, iouThreshold = 0.48) {
   for (const cand of sorted) {
     let overlapped = false;
     for (const k of kept) {
-      if (k.category === cand.category && computeIoU(k, cand) > iouThreshold) {
-        overlapped = true;
-        break;
+      if (k.category === cand.category) {
+        if (computeIoU(k, cand) > iouThreshold || computeContainment(k, cand) > 0.78) {
+          overlapped = true;
+          break;
+        }
       }
     }
     if (!overlapped) kept.push(cand);
@@ -133,7 +143,7 @@ export function applyNMS(boxes, iouThreshold = 0.48) {
 /**
  * RGB (0..255) から HSV (h: 0..360, s: 0..1, v: 0..1) へ変換
  */
-function rgbToHsv(r, g, b) {
+export function rgbToHsv(r, g, b) {
   const rn = r / 255;
   const gn = g / 255;
   const bn = b / 255;
@@ -153,62 +163,254 @@ function rgbToHsv(r, g, b) {
 }
 
 /**
- * Canvas 2D コンテキスト上の選手バウンディングボックスから芝生色を除外してユニフォーム色 [R, G, B] を抽出
+ * Canvas上の選手胸元から「ビブス色特徴」を抽出する
+ * - 蛍光イエロー・蛍光グリーンビブスが芝生色マスクで消えないよう高明度・高彩度蛍光色を保護
+ * - ビブスの脇から見えるインナーTシャツ（黒/白）に引きずられないよう高彩度ピクセルを優先抽出
  */
-export function extractJerseyColorFromCtx(ctx, canvasW, canvasH, box) {
+export function extractBibFeatureFromCtx(ctx, canvasW, canvasH, box) {
   const bw = box.x2 - box.x1;
   const bh = box.y2 - box.y1;
-  if (bw < 8 || bh < 14) return null;
+  if (bw < 6 || bh < 12) return null;
 
-  const cx1 = Math.max(0, Math.floor(box.x1 + bw * 0.28));
-  const cx2 = Math.min(canvasW, Math.ceil(box.x1 + bw * 0.72));
-  const cy1 = Math.max(0, Math.floor(box.y1 + bh * 0.18));
-  const cy2 = Math.min(canvasH, Math.ceil(box.y1 + bh * 0.48));
+  // 胸〜みぞおち中央（ビブスが一番大きく映る 横30%〜70%, 縦21%〜49%）
+  const cx1 = Math.max(0, Math.floor(box.x1 + bw * 0.30));
+  const cx2 = Math.min(canvasW, Math.ceil(box.x1 + bw * 0.70));
+  const cy1 = Math.max(0, Math.floor(box.y1 + bh * 0.21));
+  const cy2 = Math.min(canvasH, Math.ceil(box.y1 + bh * 0.49));
 
   const pw = cx2 - cx1;
   const ph = cy2 - cy1;
   if (pw < 2 || ph < 2) return null;
 
   const imgData = ctx.getImageData(cx1, cy1, pw, ph).data;
-  const rList = [];
-  const gList = [];
-  const bList = [];
+  const validPixels = [];
+  const vividPixels = [];
+  const fallbackPixels = [];
 
-  const allR = [];
-  const allG = [];
-  const allB = [];
-
-  // ピクセルをサンプリングして芝生の緑を除外
-  const step = Math.max(1, Math.floor((pw * ph) / 64));
+  const step = Math.max(1, Math.floor((pw * ph) / 80));
   for (let i = 0; i < imgData.length; i += 4 * step) {
     const r = imgData[i];
     const g = imgData[i + 1];
     const b = imgData[i + 2];
-    allR.push(r);
-    allG.push(g);
-    allB.push(b);
+    fallbackPixels.push([r, g, b]);
 
     const hsv = rgbToHsv(r, g, b);
-    const isGrassGreen = hsv.h >= 65 && hsv.h <= 165 && hsv.s >= 0.22;
-    if (!isGrassGreen) {
-      rList.push(r);
-      gList.push(g);
-      bList.push(b);
+
+    // 蛍光イエロー〜蛍光ライムビブス (H:48..96, S>=0.45, V>=0.72) は芝生ではなくビブスとして保護
+    const isNeonBib = hsv.h >= 48 && hsv.h <= 98 && hsv.s >= 0.45 && hsv.v >= 0.72;
+    // 一般的な天然芝・人工芝の緑色を除外
+    const isPitchGrass = !isNeonBib && hsv.h >= 72 && hsv.h <= 162 && hsv.s >= 0.20 && hsv.v <= 0.76;
+    if (isPitchGrass) continue;
+
+    validPixels.push([r, g, b]);
+
+    // 彩度が高いビブス特有の色ピクセル
+    if (hsv.s >= 0.34 && hsv.v >= 0.30) {
+      vividPixels.push([r, g, b]);
     }
   }
 
-  const pickMedian = (arr) => {
-    const s = [...arr].sort((a, b) => a - b);
-    return s[Math.floor(s.length / 2)];
+  const medianRgbOf = (arr) => {
+    if (arr.length === 0) return [160, 160, 160];
+    const medCh = (ch) => {
+      const s = arr.map((p) => p[ch]).sort((a, b) => a - b);
+      return s[Math.floor(s.length / 2)];
+    };
+    return [medCh(0), medCh(1), medCh(2)];
   };
 
-  if (rList.length >= 4) {
-    return [pickMedian(rList), pickMedian(gList), pickMedian(bList)];
+  const baseArr = validPixels.length >= 4 ? validPixels : fallbackPixels;
+  const medianRgb = medianRgbOf(baseArr);
+  const vividRatio = baseArr.length > 0 ? vividPixels.length / baseArr.length : 0;
+  const vividRgb = vividPixels.length >= 3 ? medianRgbOf(vividPixels) : medianRgb;
+
+  return {
+    medianRgb,
+    vividRgb,
+    vividRatio,
+  };
+}
+
+/**
+ * RGB値から最も近いビブス表示テーマカラーキーを判定する
+ */
+export function rgbToThemeKey(rgb) {
+  const { h, s, v } = rgbToHsv(rgb[0], rgb[1], rgb[2]);
+  if (s < 0.20) {
+    return v >= 0.62 ? "white" : "black";
   }
-  if (allR.length > 0) {
-    return [pickMedian(allR), pickMedian(allG), pickMedian(allB)];
+  if (h >= 340 || h < 14) return "red";
+  if (h >= 14 && h < 42) return "orange";
+  if (h >= 42 && h < 74) return "yellow";
+  if (h >= 74 && h < 158) return "green";
+  if (h >= 158 && h < 202) return "cyan";
+  if (h >= 202 && h < 268) return "blue";
+  return "pink";
+}
+
+/**
+ * 指定されたビブス色カテゴリにどれだけ一致するかを 0..1 のスコアで返す
+ */
+export function matchBibCategoryScore(stat, targetBib) {
+  // 高彩度成分がある選手は vividRgb を優先評価（インナーシャツ混入対策）
+  const useVivid = targetBib !== "white" && stat.vividRatio >= 0.18;
+  const rgb = useVivid ? stat.vividRgb : stat.medianRgb;
+  const { h, s, v } = rgbToHsv(rgb[0], rgb[1], rgb[2]);
+
+  if (targetBib === "white") {
+    if (s <= 0.24 && v >= 0.62) return 0.7 + (v - 0.62) - s * 0.5;
+    return 0;
   }
-  return null;
+
+  // 有彩色ビブスは一定以上の彩度・明度が必要
+  if (s < 0.28 || v < 0.28 || stat.vividRatio < 0.14) return 0;
+
+  const hueDist = (h1, h2) => {
+    const d = Math.abs(h1 - h2) % 360;
+    return d > 180 ? 360 - d : d;
+  };
+
+  let centerHue = 56;
+  let maxTol = 24;
+  if (targetBib === "yellow") {
+    centerHue = 58; // 黄色〜蛍光イエロー
+    maxTol = 25;
+  } else if (targetBib === "orange") {
+    centerHue = 26;
+    maxTol = 18;
+  } else if (targetBib === "pink") {
+    // 赤〜マゼンタピンク (315..360, 0..16)
+    const dRed = Math.min(hueDist(h, 350), hueDist(h, 4));
+    const dPink = hueDist(h, 328);
+    const d = Math.min(dRed, dPink);
+    if (d > 26) return 0;
+    return (1 - d / 26) * 0.6 + s * 0.4;
+  } else if (targetBib === "green") {
+    centerHue = 98; // 蛍光ライム〜緑ビブス
+    maxTol = 34;
+  } else if (targetBib === "blue") {
+    centerHue = 215; // 水色〜青ビブス
+    maxTol = 40;
+  }
+
+  const dist = hueDist(h, centerHue);
+  if (dist > maxTol) return 0;
+  return (1 - dist / maxTol) * 0.6 + Math.min(1, s) * 0.25 + Math.min(1, stat.vividRatio) * 0.15;
+}
+
+/**
+ * 選手群のビブス特徴リスト [{ vividRgb, medianRgb, vividRatio }, ...] から
+ * ビブス色モード ("auto" | "yellow" | "orange" | "pink" | "green" | "blue" | "white") に基づいて
+ * 2チーム ("A" / "B") およびボード表示カラー (colorKey) を決定する
+ */
+export function classifyPlayersByBibMode(playerStats, bibMode = "auto") {
+  const n = playerStats.length;
+  if (n === 0) return { teams: [], colorKeys: [], teamAColor: "red", teamBColor: "blue" };
+
+  const pickContrastTeamBColor = (teamAColor, nonBibStats) => {
+    // 非ビブス組の平均的な色を推定しつつ、ビブス色と 확실に見分けがつく色を選ぶ
+    if (nonBibStats.length > 0) {
+      const avg = [0, 0, 0];
+      nonBibStats.forEach((st) => {
+        avg[0] += st.medianRgb[0];
+        avg[1] += st.medianRgb[1];
+        avg[2] += st.medianRgb[2];
+      });
+      const meanRgb = [avg[0] / nonBibStats.length, avg[1] / nonBibStats.length, avg[2] / nonBibStats.length];
+      const naturalKey = rgbToThemeKey(meanRgb);
+      if (naturalKey !== teamAColor) {
+        return naturalKey;
+      }
+    }
+    return teamAColor === "blue" || teamAColor === "cyan" ? "red" : "blue";
+  };
+
+  // 1. ユーザーが明示的にビブス色を指定した場合
+  if (bibMode && bibMode !== "auto") {
+    const scores = playerStats.map((st) => matchBibCategoryScore(st, bibMode));
+    const hasBib = scores.map((sc) => sc >= 0.34);
+
+    // もし閾値0.34で全員同じ側になった場合は上位半分/相対スコアで補助分割
+    const bibCount = hasBib.filter(Boolean).length;
+    let teams;
+    if (bibCount > 0 && bibCount < n) {
+      teams = hasBib.map((b) => (b ? "A" : "B"));
+    } else {
+      const indexed = scores.map((sc, idx) => ({ sc, idx })).sort((a, b) => b.sc - a.sc);
+      const split = Math.max(1, Math.round(n / 2));
+      teams = new Array(n).fill("B");
+      for (let i = 0; i < split; i++) {
+        if (indexed[i].sc > 0.10 || bibCount === n) {
+          teams[indexed[i].idx] = "A";
+        }
+      }
+    }
+
+    const teamAColor = bibMode === "pink" ? "pink" : bibMode;
+    const nonBibStats = playerStats.filter((_, i) => teams[i] === "B");
+    const teamBColor = pickContrastTeamBColor(teamAColor, nonBibStats);
+    const colorKeys = teams.map((t) => (t === "A" ? teamAColor : teamBColor));
+    return { teams, colorKeys, teamAColor, teamBColor };
+  }
+
+  // 2. 自動判定モード ("auto"):
+  // まず「片方のチームだけが蛍光/有彩色ビブスを着ているケース（黄・オレンジ・ピンク/赤・蛍光緑・青）」を検出
+  const candidateBibs = ["yellow", "orange", "pink", "green", "blue"];
+  let bestCandidate = null;
+  let bestSeparationScore = -1;
+
+  for (const cand of candidateBibs) {
+    const scores = playerStats.map((st) => matchBibCategoryScore(st, cand));
+    const matched = scores.filter((s) => s >= 0.38);
+    const ratio = matched.length / n;
+    // 全体の 22%〜78% がそのビブス色を明確に着ている場合、片側ビブス試合と判定！
+    if (matched.length >= 1 && matched.length < n && ratio >= 0.22 && ratio <= 0.78) {
+      const meanMatch = matched.reduce((a, b) => a + b, 0) / matched.length;
+      const balanceBonus = 1.0 - Math.abs(0.5 - ratio); // 5対5など半々に近いほど高評価
+      const sepScore = meanMatch * 0.7 + balanceBonus * 0.3;
+      if (sepScore > bestSeparationScore) {
+        bestSeparationScore = sepScore;
+        bestCandidate = { cand, scores };
+      }
+    }
+  }
+
+  if (bestCandidate && n >= 2) {
+    const teams = bestCandidate.scores.map((s) => (s >= 0.38 ? "A" : "B"));
+    const teamAColor = bestCandidate.cand;
+    const nonBibStats = playerStats.filter((_, i) => teams[i] === "B");
+    const teamBColor = pickContrastTeamBColor(teamAColor, nonBibStats);
+    const colorKeys = teams.map((t) => (t === "A" ? teamAColor : teamBColor));
+    return { teams, colorKeys, teamAColor, teamBColor };
+  }
+
+  // 3. 両チームともユニフォーム着用（または白vs黒など）の場合は代表RGBで K-Means (k=2) 分類
+  const repRgbs = playerStats.map((st) => (st.vividRatio >= 0.25 ? st.vividRgb : st.medianRgb));
+  const teams = clusterTeamsKMeans(repRgbs);
+
+  const groupA = repRgbs.filter((_, i) => teams[i] === "A");
+  const groupB = repRgbs.filter((_, i) => teams[i] === "B");
+
+  const avgRgb = (arr) => {
+    if (arr.length === 0) return [220, 50, 50];
+    const s = [0, 0, 0];
+    arr.forEach((c) => {
+      s[0] += c[0];
+      s[1] += c[1];
+      s[2] += c[2];
+    });
+    return [s[0] / arr.length, s[1] / arr.length, s[2] / arr.length];
+  };
+
+  let teamAColor = groupA.length > 0 ? rgbToThemeKey(avgRgb(groupA)) : "red";
+  let teamBColor = groupB.length > 0 ? rgbToThemeKey(avgRgb(groupB)) : "blue";
+  if (teamAColor === teamBColor) {
+    teamAColor = "red";
+    teamBColor = "blue";
+  }
+
+  const colorKeys = teams.map((t) => (t === "A" ? teamAColor : teamBColor));
+  return { teams, colorKeys, teamAColor, teamBColor };
 }
 
 /**
@@ -219,7 +421,6 @@ export function clusterTeamsKMeans(rgbSamples) {
   if (n === 0) return [];
   if (n === 1) return ["A"];
 
-  // 最も色が離れている2点を初期セントロイドに選ぶ
   let c0 = [...rgbSamples[0]];
   let maxDist = -1;
   let farthestIdx = 1;
@@ -234,7 +435,7 @@ export function clusterTeamsKMeans(rgbSamples) {
 
   const labels = new Array(n).fill(0);
 
-  for (let iter = 0; iter < 16; iter++) {
+  for (let iter = 0; iter < 18; iter++) {
     let changed = false;
     for (let i = 0; i < n; i++) {
       const d0 = colorDistSq(rgbSamples[i], c0);
@@ -269,7 +470,6 @@ export function clusterTeamsKMeans(rgbSamples) {
     if (cnt1 > 0) c1 = [sum1[0] / cnt1, sum1[1] / cnt1, sum1[2] / cnt1];
   }
 
-  // 赤みが強い方のクラスタを優先的に Team A（赤駒）へ割り当てると直感的になる
   const redness0 = c0[0] - c0[2];
   const redness1 = c1[0] - c1[2];
   const teamALabel = redness0 >= redness1 ? 0 : 1;
@@ -281,7 +481,7 @@ function colorDistSq(a, b) {
   const dr = a[0] - b[0];
   const dg = a[1] - b[1];
   const db = a[2] - b[2];
-  return dr * dr * 2 + dg * dg * 4 + db * db * 3; // 人間の視覚に近い重み付き色距離
+  return dr * dr * 2 + dg * dg * 4 + db * db * 3;
 }
 
 /**
@@ -297,9 +497,9 @@ export class BrowserVisionEngine {
 
   /**
    * MediaPipe ObjectDetector をCDNから遅延ロード・初期化する
-   * @param {"lite0" | "lite2"} modelKey
+   * ボールの弱い検出シグナルも拾えるよう scoreThreshold は 0.14 に設定し、後段でクラス別フィルタをかける
    */
-  async ensureDetector(modelKey = "lite0", onStatus = null) {
+  async ensureDetector(modelKey = "lite2", onStatus = null) {
     if (this._detector && this._loadedModelKey === modelKey) {
       return this._detector;
     }
@@ -321,38 +521,30 @@ export class BrowserVisionEngine {
       this._detector = null;
     }
 
-    const modelUrl = MODEL_URLS[modelKey] || MODEL_URLS.lite0;
+    const modelUrl = MODEL_URLS[modelKey] || MODEL_URLS.lite2;
     if (onStatus) {
       onStatus(
         modelKey === "lite2"
           ? "高精度AIモデル(EfficientDet-Lite2)を準備中..."
-          : "軽量AIモデル(EfficientDet-Lite0)を準備中..."
+          : "高速AIモデル(EfficientDet-Lite0)を準備中..."
       );
     }
 
-    // まずスマホGPU (WebGL) デリゲートで高速初期化を試み、非対応端末ではCPU (WASM) に自動フォールバック
+    const detectorOpts = (delegate) => ({
+      baseOptions: {
+        modelAssetPath: modelUrl,
+        delegate,
+      },
+      runningMode: "IMAGE",
+      scoreThreshold: 0.14, // 小さいサッカーボールも拾うため低めに受け取り後段で精密選別
+      maxResults: 40,
+      categoryAllowlist: ["person", "sports ball"],
+    });
+
     try {
-      this._detector = await ObjectDetector.createFromOptions(this._visionFileset, {
-        baseOptions: {
-          modelAssetPath: modelUrl,
-          delegate: "GPU",
-        },
-        runningMode: "IMAGE",
-        scoreThreshold: 0.23,
-        maxResults: 30,
-        categoryAllowlist: ["person", "sports ball"],
-      });
+      this._detector = await ObjectDetector.createFromOptions(this._visionFileset, detectorOpts("GPU"));
     } catch (_) {
-      this._detector = await ObjectDetector.createFromOptions(this._visionFileset, {
-        baseOptions: {
-          modelAssetPath: modelUrl,
-          delegate: "CPU",
-        },
-        runningMode: "IMAGE",
-        scoreThreshold: 0.23,
-        maxResults: 30,
-        categoryAllowlist: ["person", "sports ball"],
-      });
+      this._detector = await ObjectDetector.createFromOptions(this._visionFileset, detectorOpts("CPU"));
     }
 
     this._loadedModelKey = modelKey;
@@ -360,7 +552,7 @@ export class BrowserVisionEngine {
   }
 
   /**
-   * HTMLVideoElement を指定区間シークしながらスマホ内でフレーム解析＆2Dボード座標変換を行う
+   * 動画を指定区間シークしながらコート集中ズーム推論・ビブス分類・2Dボード射影変換を行う
    */
   async analyzeVideoInBrowser({
     videoFileUrl,
@@ -368,9 +560,10 @@ export class BrowserVisionEngine {
     dstPointsNorm,
     startSec,
     endSec,
-    sampleFps = 6,
-    modelKey = "lite0",
-    enableTiledScan = false,
+    sampleFps = 8,
+    modelKey = "lite2",
+    enableTiledScan = true,
+    bibMode = "auto",
     filterOutside = true,
     onProgress = null,
   }) {
@@ -383,7 +576,6 @@ export class BrowserVisionEngine {
       if (onProgress) onProgress(4, msg);
     });
 
-    // 解析専用の動画要素を生成（モバイルブラウザが画面外要素のデコードを止めないようビューポート内に微小配置）
     const video = createInViewportHiddenVideo();
 
     try {
@@ -396,8 +588,8 @@ export class BrowserVisionEngine {
       const actualStart = Math.max(0, Math.min(startSec, duration));
       const actualEnd = Math.max(actualStart + 0.5, Math.min(endSec, duration));
 
-      // 推論用オフスクリーンCanvas（長辺最大960pxに正規化してメモリ・速度を最適化）
-      const maxDim = 960;
+      // 作業解像度を最大1280pxに引き上げて遠くの選手・ボールのディテールを保持
+      const maxDim = 1280;
       const scale = Math.min(1.0, maxDim / Math.max(vidW, vidH));
       const workW = Math.round(vidW * scale);
       const workH = Math.round(vidH * scale);
@@ -407,22 +599,31 @@ export class BrowserVisionEngine {
       frameCanvas.height = workH;
       const frameCtx = frameCanvas.getContext("2d", { willReadFrequently: true });
 
-      // タイル分割スキャン用のサブCanvas（奥の小さい選手の検出力アップ用）
       const tileCanvas = document.createElement("canvas");
       const tileCtx = tileCanvas.getContext("2d");
 
-      const dt = 1.0 / Math.max(2, Math.min(12, sampleFps));
+      // 指定されたコート4点から「コート集中ROI（頭上マージン込み）」を計算し無駄な背景・空をカット
+      const xs = srcPointsNorm.map((p) => p[0]);
+      const ys = srcPointsNorm.map((p) => p[1]);
+      const roiX1 = Math.max(0, Math.floor((Math.min(...xs) - 0.06) * workW));
+      const roiX2 = Math.min(workW, Math.ceil((Math.max(...xs) + 0.06) * workW));
+      const roiY1 = Math.max(0, Math.floor((Math.min(...ys) - 0.18) * workH)); // 奥側の選手の身長分を上に確保
+      const roiY2 = Math.min(workH, Math.ceil((Math.max(...ys) + 0.05) * workH));
+      const roiW = Math.max(64, roiX2 - roiX1);
+      const roiH = Math.max(64, roiY2 - roiY1);
+
+      const dt = 1.0 / Math.max(2, Math.min(15, sampleFps));
       const timestamps = [];
       for (let t = actualStart; t <= actualEnd + 1e-4; t += dt) {
         timestamps.push(Number(Math.min(actualEnd, t).toFixed(3)));
         if (t >= actualEnd) break;
       }
 
-      // マルチオブジェクトトラッカー状態
       let nextTrackId = 1;
-      const activeTracks = []; // { id, lastStep, px, py, vxPitch, vyPitch, boxNorm }
-      const tracksRaw = new Map(); // id -> { frames: Map(stepIdx -> {x,y,vx,vy}), colorsRgb: [] }
-      const ballPositions = new Map(); // stepIdx -> {x,y,vx,vy}
+      const activeTracks = [];
+      const tracksRaw = new Map();
+      const ballPositions = new Map();
+      let prevBallPitch = null; // ボール追跡用の直前ピッチ座標
 
       for (let stepIdx = 0; stepIdx < timestamps.length; stepIdx++) {
         const tSec = timestamps[stepIdx];
@@ -430,58 +631,97 @@ export class BrowserVisionEngine {
 
         frameCtx.drawImage(video, 0, 0, workW, workH);
 
-        // 1. 全体フレームでのAI検出
-        const rawBoxes = this._detectOnCanvas(detector, frameCanvas, 0, 0, workW, workH);
+        // 1. コート集中ROI全体での推論（画面全体より実質解像度が大幅アップ）
+        const rawBoxes = this._cropAndDetect(
+          detector,
+          frameCanvas,
+          tileCanvas,
+          tileCtx,
+          roiX1,
+          roiY1,
+          roiW,
+          roiH,
+          workW,
+          workH,
+          false
+        );
 
-        // 2. 高精度タイル分割スキャン（ONの場合、左右60%オーバーラップ領域を拡大推論して小さい選手も拾う）
+        // 2. 高精度マルチタイル推論（遠景2タイル＋近景2タイルで奥の選手と小さいボールを徹底検出）
         if (enableTiledScan) {
-          const tw = Math.round(workW * 0.6);
-          const th = Math.round(workH * 0.78);
-          const topOffset = Math.round(workH * 0.08);
-          tileCanvas.width = tw;
-          tileCanvas.height = th;
+          const subW = Math.round(roiW * 0.58);
+          const farH = Math.round(roiH * 0.56);
+          const nearH = Math.round(roiH * 0.64);
+          const nearY = roiY1 + (roiH - nearH);
+          const rightX = roiX1 + (roiW - subW);
 
-          // 左タイル
-          tileCtx.drawImage(frameCanvas, 0, topOffset, tw, th, 0, 0, tw, th);
-          const leftBoxes = this._detectOnCanvas(detector, tileCanvas, 0, topOffset, workW, workH);
-          rawBoxes.push(...leftBoxes);
-
-          // 右タイル
-          const rightOffset = workW - tw;
-          tileCtx.drawImage(frameCanvas, rightOffset, topOffset, tw, th, 0, 0, tw, th);
-          const rightBoxes = this._detectOnCanvas(detector, tileCanvas, rightOffset, topOffset, workW, workH);
-          rawBoxes.push(...rightBoxes);
+          // 左奥ズーム・右奥ズーム
+          rawBoxes.push(
+            ...this._cropAndDetect(detector, frameCanvas, tileCanvas, tileCtx, roiX1, roiY1, subW, farH, workW, workH, true),
+            ...this._cropAndDetect(detector, frameCanvas, tileCanvas, tileCtx, rightX, roiY1, subW, farH, workW, workH, true)
+          );
+          // 左手前ズーム・右手前ズーム
+          rawBoxes.push(
+            ...this._cropAndDetect(detector, frameCanvas, tileCanvas, tileCtx, roiX1, nearY, subW, nearH, workW, workH, true),
+            ...this._cropAndDetect(detector, frameCanvas, tileCanvas, tileCtx, rightX, nearY, subW, nearH, workW, workH, true)
+          );
         }
 
-        const detections = applyNMS(rawBoxes, 0.46);
+        const detections = applyNMS(rawBoxes, 0.44);
 
-        // 人物とボールに振り分け＆ホモグラフィ射影変換
         const personCandidates = [];
-        let bestBall = null;
+        const ballCandidates = [];
 
         for (const det of detections) {
-          const footXNorm = ((det.x1 + det.x2) * 0.5) / workW;
-          const footYNorm = det.y2 / workH;
-          const mapped = applyHomography(H, footXNorm, footYNorm);
-
-          const margin = filterOutside ? 0.14 : 0.65;
-          if (
-            mapped.x < -margin ||
-            mapped.x > 1.0 + margin ||
-            mapped.y < -margin ||
-            mapped.y > 1.0 + margin
-          ) {
-            continue;
-          }
-
-          const px = Math.max(-0.06, Math.min(1.06, mapped.x));
-          const py = Math.max(-0.06, Math.min(1.06, mapped.y));
+          const bw = det.x2 - det.x1;
+          const bh = det.y2 - det.y1;
 
           if (det.category === "sports ball") {
-            if (!bestBall || det.score > bestBall.score) {
-              bestBall = { score: det.score, x: px, y: py, vx: footXNorm, vy: footYNorm };
+            // 人間サイズのような巨大誤検出や極端に細長いノイズを除外
+            const aspect = bw / Math.max(1, bh);
+            if (bw > workW * 0.085 || bh > workH * 0.13 || aspect < 0.45 || aspect > 2.2) continue;
+
+            // ボールの中心下寄りを接地点とする
+            const bxNorm = ((det.x1 + det.x2) * 0.5) / workW;
+            const byNorm = (det.y1 + bh * 0.72) / workH;
+            const mapped = applyHomography(H, bxNorm, byNorm);
+
+            const margin = filterOutside ? 0.14 : 0.65;
+            if (
+              mapped.x < -margin ||
+              mapped.x > 1.0 + margin ||
+              mapped.y < -margin ||
+              mapped.y > 1.0 + margin
+            ) {
+              continue;
             }
+
+            ballCandidates.push({
+              score: det.score,
+              x: Math.max(-0.05, Math.min(1.05, mapped.x)),
+              y: Math.max(-0.05, Math.min(1.05, mapped.y)),
+              vx: bxNorm,
+              vy: byNorm,
+            });
           } else if (det.category === "person") {
+            // 人物は誤検出防止のためスコア0.26以上かつ極端な横長ノイズを除外
+            if (det.score < 0.26) continue;
+            if (bw > bh * 1.45) continue;
+
+            // 遠近法による足先バイアスを補正（底辺から身長の3.5%上が実際の両足重心接地点）
+            const footXNorm = ((det.x1 + det.x2) * 0.5) / workW;
+            const footYNorm = Math.max(0, det.y2 - bh * 0.035) / workH;
+            const mapped = applyHomography(H, footXNorm, footYNorm);
+
+            const margin = filterOutside ? 0.13 : 0.65;
+            if (
+              mapped.x < -margin ||
+              mapped.x > 1.0 + margin ||
+              mapped.y < -margin ||
+              mapped.y > 1.0 + margin
+            ) {
+              continue;
+            }
+
             personCandidates.push({
               box: det,
               boxNorm: {
@@ -490,25 +730,43 @@ export class BrowserVisionEngine {
                 x2: det.x2 / workW,
                 y2: det.y2 / workH,
               },
-              px,
-              py,
+              px: Math.max(-0.05, Math.min(1.05, mapped.x)),
+              py: Math.max(-0.05, Math.min(1.05, mapped.y)),
               vx: Number(footXNorm.toFixed(4)),
               vy: Number(footYNorm.toFixed(4)),
             });
           }
         }
 
-        if (bestBall) {
-          ballPositions.set(stepIdx, {
-            x: Number(bestBall.x.toFixed(4)),
-            y: Number(bestBall.y.toFixed(4)),
-            vx: Number(bestBall.vx.toFixed(4)),
-            vy: Number(bestBall.vy.toFixed(4)),
-          });
+        // ボール候補の中から信頼度＋直前位置との連続性スコアが最も高いものを採用
+        if (ballCandidates.length > 0) {
+          let chosenBall = null;
+          let bestBallRank = -1e9;
+          for (const bc of ballCandidates) {
+            let rank = bc.score;
+            if (prevBallPitch && stepIdx - prevBallPitch.step <= 5) {
+              const dist = Math.hypot(bc.x - prevBallPitch.x, bc.y - prevBallPitch.y);
+              // 近くにある連続したボール候補にボーナスを与え、突発的な背景誤検出を抑える
+              rank += Math.max(-0.15, 0.22 - dist * 0.6);
+            }
+            if (rank > bestBallRank) {
+              bestBallRank = rank;
+              chosenBall = bc;
+            }
+          }
+          if (chosenBall) {
+            prevBallPitch = { x: chosenBall.x, y: chosenBall.y, step: stepIdx };
+            ballPositions.set(stepIdx, {
+              x: Number(chosenBall.x.toFixed(4)),
+              y: Number(chosenBall.y.toFixed(4)),
+              vx: Number(chosenBall.vx.toFixed(4)),
+              vy: Number(chosenBall.vy.toFixed(4)),
+            });
+          }
         }
 
-        // 既存トラックとのコスト最小マッチング（2Dピッチ予測位置距離 + 画像IoU）
-        const maxGapSteps = Math.max(4, Math.round(sampleFps * 0.9));
+        // 既存選手トラックとのマッチング（速度予測 + 2Dピッチ距離 + 画像IoU）
+        const maxGapSteps = Math.max(5, Math.round(sampleFps * 1.0));
         for (let i = activeTracks.length - 1; i >= 0; i--) {
           if (stepIdx - activeTracks[i].lastStep > maxGapSteps) {
             activeTracks.splice(i, 1);
@@ -526,11 +784,10 @@ export class BrowserVisionEngine {
             const cand = personCandidates[cIdx];
             const pitchDist = Math.hypot(cand.px - predX, cand.py - predY);
             const iou = computeIoU(tr.boxNorm, cand.boxNorm);
-            // 1ステップあたりコート幅の22%以上ワープする組み合わせは別人とみなす
-            const maxAllowedDist = 0.16 + 0.05 * Math.min(gap, 4);
-            if (pitchDist > maxAllowedDist && iou < 0.15) continue;
+            const maxAllowedDist = 0.15 + 0.045 * Math.min(gap, 5);
+            if (pitchDist > maxAllowedDist && iou < 0.14) continue;
 
-            const cost = pitchDist - iou * 0.18;
+            const cost = pitchDist - iou * 0.20;
             pairs.push({ tIdx, cIdx, cost });
           }
         }
@@ -547,8 +804,8 @@ export class BrowserVisionEngine {
           const tr = activeTracks[pair.tIdx];
           const cand = personCandidates[pair.cIdx];
           const gap = Math.max(1, stepIdx - tr.lastStep);
-          tr.vxPitch = 0.5 * tr.vxPitch + 0.5 * ((cand.px - tr.px) / gap);
-          tr.vyPitch = 0.5 * tr.vyPitch + 0.5 * ((cand.py - tr.py) / gap);
+          tr.vxPitch = 0.55 * tr.vxPitch + 0.45 * ((cand.px - tr.px) / gap);
+          tr.vyPitch = 0.55 * tr.vyPitch + 0.45 * ((cand.py - tr.py) / gap);
           tr.px = cand.px;
           tr.py = cand.py;
           tr.boxNorm = cand.boxNorm;
@@ -557,7 +814,6 @@ export class BrowserVisionEngine {
           this._recordTrackObservation(tracksRaw, tr.id, stepIdx, cand, frameCtx, workW, workH);
         }
 
-        // 未マッチの新規選手トラックを登録
         for (let cIdx = 0; cIdx < personCandidates.length; cIdx++) {
           if (usedCands.has(cIdx)) continue;
           const cand = personCandidates[cIdx];
@@ -576,16 +832,15 @@ export class BrowserVisionEngine {
 
         if (onProgress) {
           const pct = Math.min(95, Math.round(((stepIdx + 1) / timestamps.length) * 88) + 6);
-          onProgress(pct, `スマホ内AIで動きを解析中... (${stepIdx + 1}/${timestamps.length} フレーム)`);
+          onProgress(pct, `高精度AIスキャン中... (${stepIdx + 1}/${timestamps.length} フレーム)`);
         }
 
-        // UIスレッドをブロックしないよう1フレーム待機
         await new Promise((r) => setTimeout(r, 0));
       }
 
-      if (onProgress) onProgress(97, "軌道のスムージングとチーム色分けを実行中...");
+      if (onProgress) onProgress(97, "ビブス色のチーム判定と軌道の高精度補正を実行中...");
 
-      const playersOutput = this._postprocessPlayerTracks(tracksRaw, timestamps.length);
+      const { playersOutput, teamColors } = this._postprocessPlayerTracks(tracksRaw, timestamps.length, bibMode);
       const ballOutput = this._postprocessBallTrack(ballPositions, timestamps.length);
 
       return {
@@ -596,12 +851,13 @@ export class BrowserVisionEngine {
           end_sec: actualEnd,
           sample_fps: sampleFps,
         },
+        bib_mode: bibMode,
+        team_colors: teamColors,
         timestamps,
         players: playersOutput,
         ball: ballOutput,
       };
     } finally {
-      // メモリおよび一時DOM要素を確実に解放
       video.pause();
       video.removeAttribute("src");
       video.load();
@@ -609,8 +865,17 @@ export class BrowserVisionEngine {
     }
   }
 
-  _detectOnCanvas(detector, canvas, offsetX, offsetY, fullW, fullH) {
-    const res = detector.detect(canvas);
+  /**
+   * 指定領域をサブCanvasに切り出してObjectDetectorを実行し、全体座標へ戻す
+   * isSubTile=true のときはタイルの切断境界で半分に切れた人物ボックス（足元位置が狂う原因）を除外する
+   */
+  _cropAndDetect(detector, srcCanvas, tileCanvas, tileCtx, cx, cy, cw, ch, fullW, fullH, isSubTile) {
+    if (cw < 32 || ch < 32) return [];
+    tileCanvas.width = cw;
+    tileCanvas.height = ch;
+    tileCtx.drawImage(srcCanvas, cx, cy, cw, ch, 0, 0, cw, ch);
+
+    const res = detector.detect(tileCanvas);
     const out = [];
     if (!res || !res.detections) return out;
 
@@ -618,11 +883,18 @@ export class BrowserVisionEngine {
       if (!d.boundingBox || !d.categories || d.categories.length === 0) continue;
       const cat = d.categories[0];
       const bb = d.boundingBox;
-      const x1 = Math.max(0, offsetX + bb.originX);
-      const y1 = Math.max(0, offsetY + bb.originY);
-      const x2 = Math.min(fullW, offsetX + bb.originX + bb.width);
-      const y2 = Math.min(fullH, offsetY + bb.originY + bb.height);
-      if (x2 <= x1 + 4 || y2 <= y1 + 6) continue;
+
+      // サブタイルの下端で下半身が切れている人物ボックスは足元座標が上にズレるため除外（下側タイル側に任せる）
+      if (isSubTile && cat.categoryName === "person") {
+        const touchesBottomCut = cy + ch < fullH - 8 && bb.originY + bb.height >= ch - 4;
+        if (touchesBottomCut) continue;
+      }
+
+      const x1 = Math.max(0, cx + bb.originX);
+      const y1 = Math.max(0, cy + bb.originY);
+      const x2 = Math.min(fullW, cx + bb.originX + bb.width);
+      const y2 = Math.min(fullH, cy + bb.originY + bb.height);
+      if (x2 <= x1 + 3 || y2 <= y1 + 4) continue;
 
       out.push({
         x1,
@@ -640,7 +912,7 @@ export class BrowserVisionEngine {
     if (!tracksRaw.has(trackId)) {
       tracksRaw.set(trackId, {
         frames: new Map(),
-        colorsRgb: [],
+        bibFeatures: [],
       });
     }
     const entry = tracksRaw.get(trackId);
@@ -651,14 +923,14 @@ export class BrowserVisionEngine {
       vy: cand.vy,
     });
 
-    if (entry.colorsRgb.length < 20) {
-      const rgb = extractJerseyColorFromCtx(ctx, workW, workH, cand.box);
-      if (rgb) entry.colorsRgb.push(rgb);
+    if (entry.bibFeatures.length < 24) {
+      const feat = extractBibFeatureFromCtx(ctx, workW, workH, cand.box);
+      if (feat) entry.bibFeatures.push(feat);
     }
   }
 
-  _postprocessPlayerTracks(tracksRaw, numSteps) {
-    const minAppearances = Math.max(2, Math.min(4, Math.floor(numSteps * 0.1)));
+  _postprocessPlayerTracks(tracksRaw, numSteps, bibMode = "auto") {
+    const minAppearances = Math.max(2, Math.min(4, Math.floor(numSteps * 0.09)));
     const validIds = [];
     for (const [tid, data] of tracksRaw.entries()) {
       if (data.frames.size >= minAppearances) {
@@ -666,80 +938,43 @@ export class BrowserVisionEngine {
       }
     }
     validIds.sort((a, b) => a - b);
-    if (validIds.length === 0) return [];
+    if (validIds.length === 0) {
+      return { playersOutput: [], teamColors: { A: "red", B: "blue" } };
+    }
 
-    // 各選手の代表ユニフォーム色(RGB)を算出
-    const repColors = validIds.map((tid) => {
-      const samples = tracksRaw.get(tid).colorsRgb;
-      if (samples.length === 0) return [180, 180, 180];
-      const med = (idx) => {
-        const arr = samples.map((c) => c[idx]).sort((a, b) => a - b);
+    // 各選手トラックの時系列ビブス特徴を集約
+    const aggregatedStats = validIds.map((tid) => {
+      const feats = tracksRaw.get(tid).bibFeatures;
+      if (feats.length === 0) {
+        return { medianRgb: [170, 170, 170], vividRgb: [170, 170, 170], vividRatio: 0 };
+      }
+      const medVec = (key, idx) => {
+        const arr = feats.map((f) => f[key][idx]).sort((a, b) => a - b);
         return arr[Math.floor(arr.length / 2)];
       };
-      return [med(0), med(1), med(2)];
+      const ratioSorted = feats.map((f) => f.vividRatio).sort((a, b) => a - b);
+      const medRatio = ratioSorted[Math.floor(ratioSorted.length / 2)];
+
+      return {
+        medianRgb: [medVec("medianRgb", 0), medVec("medianRgb", 1), medVec("medianRgb", 2)],
+        vividRgb: [medVec("vividRgb", 0), medVec("vividRgb", 1), medVec("vividRgb", 2)],
+        vividRatio: medRatio,
+      };
     });
 
-    const teams = clusterTeamsKMeans(repColors);
+    const { teams, colorKeys, teamAColor, teamBColor } = classifyPlayersByBibMode(aggregatedStats, bibMode);
     const counters = { A: 1, B: 1 };
     const playersOut = [];
 
     validIds.forEach((tid, idx) => {
       const framesMap = tracksRaw.get(tid).frames;
-      const steps = Array.from(framesMap.keys()).sort((a, b) => a - b);
-      const first = steps[0];
-      const last = steps[steps.length - 1];
+      const smoothed = smoothTrajectoryZeroPhase(framesMap, numSteps, 7);
 
-      // 短い途切れ（最大6ステップ）を線形補間
-      const dense = new Map(framesMap);
-      for (let i = 0; i < steps.length - 1; i++) {
-        const s0 = steps[i];
-        const s1 = steps[i + 1];
-        const gap = s1 - s0;
-        if (gap > 1 && gap <= 6) {
-          const p0 = framesMap.get(s0);
-          const p1 = framesMap.get(s1);
-          for (let g = 1; g < gap; g++) {
-            const r = g / gap;
-            dense.set(s0 + g, {
-              x: p0.x + (p1.x - p0.x) * r,
-              y: p0.y + (p1.y - p0.y) * r,
-              vx: p0.vx + (p1.vx - p0.vx) * r,
-              vy: p0.vy + (p1.vy - p0.vy) * r,
-            });
-          }
-        }
-      }
-
-      // EMA平滑化フィルタ
-      const alpha = 0.45;
-      let emaX = null;
-      let emaY = null;
-      const smoothed = new Array(numSteps).fill(null);
-
-      for (let s = first; s <= last; s++) {
-        if (dense.has(s)) {
-          const pt = dense.get(s);
-          if (emaX === null) {
-            emaX = pt.x;
-            emaY = pt.y;
-          } else {
-            emaX = alpha * pt.x + (1 - alpha) * emaX;
-            emaY = alpha * pt.y + (1 - alpha) * emaY;
-          }
-          smoothed[s] = {
-            x: Number(emaX.toFixed(4)),
-            y: Number(emaY.toFixed(4)),
-            vx: Number(pt.vx.toFixed(4)),
-            vy: Number(pt.vy.toFixed(4)),
-          };
-        } else {
-          emaX = null;
-          emaY = null;
-        }
-      }
-
-      const [r, g, b] = repColors[idx].map((v) => Math.max(0, Math.min(255, Math.round(v))));
+      const st = aggregatedStats[idx];
+      const dispRgb = st.vividRatio >= 0.20 ? st.vividRgb : st.medianRgb;
+      const [r, g, b] = dispRgb.map((v) => Math.max(0, Math.min(255, Math.round(v))));
       const hex = `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+
       const team = teams[idx];
       const num = counters[team]++;
 
@@ -749,49 +984,114 @@ export class BrowserVisionEngine {
         number: num,
         label: String(num),
         team,
+        color_key: colorKeys[idx],
         jersey_color: hex,
+        bib_stat: st, // 解析後のワンタップビブス色再分類用に保持
         visible: true,
         positions: smoothed,
       });
     });
 
-    return playersOut;
+    return {
+      playersOutput: playersOut,
+      teamColors: { A: teamAColor, B: teamBColor },
+    };
   }
 
   _postprocessBallTrack(ballMap, numSteps) {
-    const out = new Array(numSteps).fill(null);
-    if (ballMap.size === 0) return out;
-
-    const steps = Array.from(ballMap.keys()).sort((a, b) => a - b);
-    const dense = new Map(ballMap);
-    for (let i = 0; i < steps.length - 1; i++) {
-      const s0 = steps[i];
-      const s1 = steps[i + 1];
-      const gap = s1 - s0;
-      if (gap > 1 && gap <= 8) {
-        const p0 = ballMap.get(s0);
-        const p1 = ballMap.get(s1);
-        for (let g = 1; g < gap; g++) {
-          const r = g / gap;
-          dense.set(s0 + g, {
-            x: Number((p0.x + (p1.x - p0.x) * r).toFixed(4)),
-            y: Number((p0.y + (p1.y - p0.y) * r).toFixed(4)),
-            vx: Number((p0.vx + (p1.vx - p0.vx) * r).toFixed(4)),
-            vy: Number((p0.vy + (p1.vy - p0.vy) * r).toFixed(4)),
-          });
-        }
-      }
-    }
-    for (const [s, pt] of dense.entries()) {
-      out[s] = pt;
-    }
-    return out;
+    if (ballMap.size === 0) return new Array(numSteps).fill(null);
+    return smoothTrajectoryZeroPhase(ballMap, numSteps, 12);
   }
 }
 
 /**
- * モバイルブラウザ（iOS Safari / Android Chrome）が「画面外メディア」と判定して
- * ハードウェアデコーダーを停止するのを防ぐため、ビューポート内右下に2pxの透明要素として配置する
+ * 欠損フレーム補間 ＋ スパイク外れ値除去 ＋ ゼロ位相（遅れなし前後対称）スムージング
+ */
+function smoothTrajectoryZeroPhase(framesMap, numSteps, maxGapFill = 7) {
+  const steps = Array.from(framesMap.keys()).sort((a, b) => a - b);
+  if (steps.length === 0) return new Array(numSteps).fill(null);
+
+  const dense = new Map(framesMap);
+  for (let i = 0; i < steps.length - 1; i++) {
+    const s0 = steps[i];
+    const s1 = steps[i + 1];
+    const gap = s1 - s0;
+    if (gap > 1 && gap <= maxGapFill) {
+      const p0 = framesMap.get(s0);
+      const p1 = framesMap.get(s1);
+      for (let g = 1; g < gap; g++) {
+        const r = g / gap;
+        dense.set(s0 + g, {
+          x: p0.x + (p1.x - p0.x) * r,
+          y: p0.y + (p1.y - p0.y) * r,
+          vx: p0.vx + (p1.vx - p0.vx) * r,
+          vy: p0.vy + (p1.vy - p0.vy) * r,
+        });
+      }
+    }
+  }
+
+  // 連続セグメントごとに3点メディアン外れ値除去＋ゼロ位相ガウシアン平滑化
+  const out = new Array(numSteps).fill(null);
+  let segStart = -1;
+
+  const flushSegment = (start, end) => {
+    const len = end - start + 1;
+    const arr = [];
+    for (let s = start; s <= end; s++) arr.push({ ...dense.get(s) });
+
+    // 1フレームだけ大きく飛んだ外れ値を3点中央値で抑える
+    if (len >= 3) {
+      const medFiltered = arr.map((p) => ({ ...p }));
+      for (let i = 1; i < len - 1; i++) {
+        const mx = [arr[i - 1].x, arr[i].x, arr[i + 1].x].sort((a, b) => a - b)[1];
+        const my = [arr[i - 1].y, arr[i].y, arr[i + 1].y].sort((a, b) => a - b)[1];
+        if (Math.hypot(arr[i].x - mx, arr[i].y - my) > 0.07) {
+          medFiltered[i].x = mx;
+          medFiltered[i].y = my;
+        }
+      }
+      for (let i = 0; i < len; i++) arr[i] = medFiltered[i];
+    }
+
+    // 前後対称カーネル [0.22, 0.56, 0.22] を2回適用（時間遅れゼロで滑らかに）
+    for (let pass = 0; pass < 2; pass++) {
+      if (len < 3) break;
+      const next = arr.map((p) => ({ ...p }));
+      for (let i = 1; i < len - 1; i++) {
+        next[i].x = 0.22 * arr[i - 1].x + 0.56 * arr[i].x + 0.22 * arr[i + 1].x;
+        next[i].y = 0.22 * arr[i - 1].y + 0.56 * arr[i].y + 0.22 * arr[i + 1].y;
+        next[i].vx = 0.22 * arr[i - 1].vx + 0.56 * arr[i].vx + 0.22 * arr[i + 1].vx;
+        next[i].vy = 0.22 * arr[i - 1].vy + 0.56 * arr[i].vy + 0.22 * arr[i + 1].vy;
+      }
+      for (let i = 0; i < len; i++) arr[i] = next[i];
+    }
+
+    for (let i = 0; i < len; i++) {
+      out[start + i] = {
+        x: Number(arr[i].x.toFixed(4)),
+        y: Number(arr[i].y.toFixed(4)),
+        vx: Number(arr[i].vx.toFixed(4)),
+        vy: Number(arr[i].vy.toFixed(4)),
+      };
+    }
+  };
+
+  for (let s = 0; s < numSteps; s++) {
+    if (dense.has(s)) {
+      if (segStart < 0) segStart = s;
+    } else if (segStart >= 0) {
+      flushSegment(segStart, s - 1);
+      segStart = -1;
+    }
+  }
+  if (segStart >= 0) flushSegment(segStart, numSteps - 1);
+
+  return out;
+}
+
+/**
+ * モバイルブラウザが「画面外メディア」と判定してデコーダーを止めないようビューポート内右下に2px配置
  */
 export function createInViewportHiddenVideo() {
   const video = document.createElement("video");
@@ -816,7 +1116,6 @@ export function createInViewportHiddenVideo() {
 
 /**
  * iPhone Safari / Android Chrome で動画メタデータ読み込み＆デコーダー起動を確実に行うヘルパー
- * イベント取りこぼし対策として 150ms ごとの readyState ポーリングも併用する
  */
 export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000, onTick = null) {
   await new Promise((resolve, reject) => {
@@ -898,7 +1197,6 @@ export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000, onT
     video.load();
   });
 
-  // iOS Safari でデコーダーを起こし、drawImage が黒画面にならないようにする
   try {
     video.muted = true;
     const playPromise = video.play();
@@ -906,13 +1204,11 @@ export async function loadVideoElementSafe(video, srcUrl, timeoutMs = 60000, onT
       await Promise.race([playPromise, new Promise((r) => setTimeout(r, 800))]);
     }
     video.pause();
-  } catch (_) {
-    // 自動再生が制限された環境でも後続の seekVideoTo でフレーム展開される
-  }
+  } catch (_) {}
 }
 
 /**
- * iPhone Safari / Android Chrome で確実に指定秒数のフレームを描画状態までシークするヘルパー
+ * 指定秒数のフレームを描画状態までシークするヘルパー
  */
 export function seekVideoTo(video, timeSec) {
   return new Promise((resolve) => {
@@ -928,7 +1224,6 @@ export function seekVideoTo(video, timeSec) {
       done = true;
       clearTimeout(fallbackTimer);
       video.removeEventListener("seeked", finish);
-      // iOS Safari で seeked 直後の1フレーム描画を安定させるためわずかに待つ
       requestAnimationFrame(() => resolve());
     };
     const fallbackTimer = setTimeout(finish, 2500);
