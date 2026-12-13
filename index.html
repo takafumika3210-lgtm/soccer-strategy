@@ -10,8 +10,8 @@
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
   <link rel="apple-touch-icon" href="./icons/icon.svg" />
-  <title>Soccer Tactical AI v2.3 - スマホ完結作戦ボード＆動画解析</title>
-  <link rel="stylesheet" href="./css/styles.css?v=2.3" />
+  <title>Soccer Tactical AI v2.4 - スマホ完結作戦ボード＆動画解析</title>
+  <link rel="stylesheet" href="./css/styles.css?v=2.4" />
 </head>
 <body>
   <!-- トップヘッダー -->
@@ -19,7 +19,7 @@
     <div class="brand">
       <span class="brand-icon">⚽</span>
       <div class="brand-text">
-        <h1>Soccer Tactical AI <span style="font-size:0.7rem;color:#34d399;font-weight:600;">v2.3</span></h1>
+        <h1>Soccer Tactical AI <span style="font-size:0.7rem;color:#34d399;font-weight:600;">v2.4</span></h1>
         <span class="brand-sub">スマホ内完結・動画AI解析 ＆ 反省作戦ボード</span>
       </div>
     </div>
@@ -240,14 +240,31 @@
       <!-- STEP 2: コート基準4点キャリブレーション＆解析設定 -->
       <div id="tracker-step-2" class="tracker-step-card hidden">
         <div class="calib-grid">
-          <!-- 左: 動画フレーム上の4点指定 -->
+          <!-- 左: 動画フレーム上の4点指定 ＆ 対象外スペース指定 -->
           <div class="panel-card calib-video-card">
             <div class="card-header-between">
-              <h3>① 動画内のコート基準4点を合わせる</h3>
+              <h3>① コート基準4点 ＆ 対象外スペース指定</h3>
               <button id="btn-change-video" class="btn btn-ghost btn-xs">別の動画を選ぶ</button>
             </div>
-            <p class="helper-text">
-              動画上の<strong>①左奥 → ②右奥 → ③右手前 → ④左手前</strong>の4つのマーカーを指で動かしてコートの角やライン交点に合わせてください。（ドラッグ中は拡大ルーペが出ます）
+
+            <!-- 操作モード切替ツールバー（4点移動 vs 対象外エリア囲み） -->
+            <div class="draw-toolbar" id="calib-mode-toolbar" style="margin-bottom:6px;">
+              <button type="button" class="tool-btn active" id="btn-calib-mode-points" data-calib-mode="points">
+                📐 コート4点を動かす
+              </button>
+              <button type="button" class="tool-btn" id="btn-calib-mode-exclude" data-calib-mode="exclude">
+                🚫 対象外スペースを囲む
+              </button>
+              <button type="button" class="tool-btn" id="btn-undo-exclude" title="最後の対象外スペースを1つ消す">
+                ↩️ 戻す
+              </button>
+              <button type="button" class="tool-btn" id="btn-clear-exclude" title="対象外スペースをすべて消す">
+                🧹 除外クリア
+              </button>
+            </div>
+
+            <p class="helper-text" id="calib-helper-text">
+              動画上の<strong>①左奥 → ②右奥 → ③右手前 → ④左手前</strong>の4つのマーカーを指で動かしてコートの角に合わせてください。奥で待機している子がいる場合は<strong>「🚫 対象外スペースを囲む」</strong>で除外できます。
             </p>
 
             <div class="calib-canvas-wrap">
@@ -456,6 +473,6 @@
   <!-- トースト通知 -->
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="./js/app.js?v=2.3"></script>
+  <script type="module" src="./js/app.js?v=2.4"></script>
 </body>
 </html>

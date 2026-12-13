@@ -13,7 +13,7 @@ import {
   normToCanvas,
   canvasToNorm,
   resolveTeamTheme,
-} from "./pitch.js?v=2.3";
+} from "./pitch.js?v=2.4";
 
 const STORAGE_KEY = "soccer_tactical_board_v1";
 

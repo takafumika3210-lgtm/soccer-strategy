@@ -14,14 +14,14 @@ import {
   normToCanvas,
   canvasToNorm,
   resolveTeamTheme,
-} from "./pitch.js?v=2.3";
+} from "./pitch.js?v=2.4";
 import {
   BrowserVisionEngine,
   classifyPlayersByBibMode,
   createInViewportHiddenVideo,
   loadVideoElementSafe,
   seekVideoTo,
-} from "./vision_engine.js?v=2.3";
+} from "./vision_engine.js?v=2.4";
 
 const POINT_LABELS = ["①左奥", "②右奥", "③右手前", "④左手前"];
 const POINT_COLORS = ["#ef4444", "#f59e0b", "#10b981", "#3b82f6"];
@@ -78,6 +78,11 @@ export class VideoTrackerController {
     this.draggingSrcIdx = -1;
     this.draggingDstIdx = -1;
     this._dstLayout = null;
+
+    // 対象外スペース（待機場所・ベンチ・観客など）の正規化矩形リスト [{x1, y1, x2, y2}]
+    this.calibToolMode = "points"; // "points" | "exclude"
+    this.exclusionZones = [];
+    this.activeExclusionDraft = null;
 
     // 解析結果データ
     this.analysisResult = null;
@@ -147,6 +152,44 @@ export class VideoTrackerController {
       const preset = REGION_PRESETS[e.target.value] || REGION_PRESETS.full_court;
       this.dstPoints = preset.map((p) => [...p]);
       this._renderCalibPitchCanvas();
+    });
+
+    // キャリブレーション操作モード切替（コート4点移動 vs 対象外スペース囲み）
+    const btnModePoints = document.getElementById("btn-calib-mode-points");
+    const btnModeExclude = document.getElementById("btn-calib-mode-exclude");
+    const helperTextEl = document.getElementById("calib-helper-text");
+
+    const setCalibMode = (mode) => {
+      this.calibToolMode = mode;
+      btnModePoints.classList.toggle("active", mode === "points");
+      btnModeExclude.classList.toggle("active", mode === "exclude");
+      if (mode === "exclude") {
+        helperTextEl.innerHTML =
+          "奥で待機している子やベンチ・コーチがいる場所を<strong>指でドラッグして四角く囲んでください</strong>（何箇所でも追加OK・赤い斜線内の人は動きから除外されます）。";
+      } else {
+        helperTextEl.innerHTML =
+          "動画上の<strong>①左奥 → ②右奥 → ③右手前 → ④左手前</strong>の4つのマーカーを指で動かしてコートの角に合わせてください。奥の待機スペースは<strong>「🚫 対象外スペースを囲む」</strong>で除外できます。";
+      }
+      this._renderCalibVideoCanvas();
+    };
+
+    btnModePoints.addEventListener("click", () => setCalibMode("points"));
+    btnModeExclude.addEventListener("click", () => setCalibMode("exclude"));
+
+    document.getElementById("btn-undo-exclude").addEventListener("click", () => {
+      if (this.exclusionZones.length > 0) {
+        this.exclusionZones.pop();
+        this._renderCalibVideoCanvas();
+        this.showToast("直前の対象外スペースを1つ取り消しました");
+      }
+    });
+
+    document.getElementById("btn-clear-exclude").addEventListener("click", () => {
+      if (this.exclusionZones.length > 0) {
+        this.exclusionZones = [];
+        this._renderCalibVideoCanvas();
+        this.showToast("対象外スペースをすべて消去しました");
+      }
     });
 
     // 動画側4点ドラッグ（拡大ルーペ付き）
@@ -393,7 +436,82 @@ export class VideoTrackerController {
       ctx.fillText(label, lx, ly);
     });
 
-    // スマホ指操作用の拡大ルーペ
+    // 対象外スペース（赤斜線ゾーン＋削除ボタン）の描画
+    const allZones = [...this.exclusionZones];
+    if (this.activeExclusionDraft) {
+      allZones.push(this._normalizeDraftRect(this.activeExclusionDraft));
+    }
+
+    allZones.forEach((z, zIdx) => {
+      const zx = z.x1 * cssW;
+      const zy = z.y1 * cssH;
+      const zw = (z.x2 - z.x1) * cssW;
+      const zh = (z.y2 - z.y1) * cssH;
+      if (zw < 3 || zh < 3) return;
+
+      ctx.save();
+      ctx.fillStyle = "rgba(239, 68, 68, 0.30)";
+      ctx.fillRect(zx, zy, zw, zh);
+
+      // 斜線ハッチング模様
+      ctx.beginPath();
+      ctx.rect(zx, zy, zw, zh);
+      ctx.clip();
+      ctx.strokeStyle = "rgba(254, 202, 202, 0.45)";
+      ctx.lineWidth = 1.5;
+      const step = 14;
+      for (let d = -zh; d < zw + zh; d += step) {
+        ctx.beginPath();
+        ctx.moveTo(zx + d, zy);
+        ctx.lineTo(zx + d - zh, zy + zh);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // 赤い破線枠
+      ctx.save();
+      ctx.strokeStyle = "#f87171";
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(zx, zy, zw, zh);
+      ctx.setLineDash([]);
+
+      // 中央ラベル
+      if (zw > 46 && zh > 22) {
+        const lbl = "🚫 対象外";
+        ctx.font = "700 11px sans-serif";
+        const tw = ctx.measureText(lbl).width + 10;
+        const cx = zx + zw * 0.5;
+        const cy = zy + zh * 0.5;
+        ctx.fillStyle = "rgba(127, 29, 29, 0.88)";
+        ctx.fillRect(cx - tw * 0.5, cy - 9, tw, 18);
+        ctx.fillStyle = "#fef2f2";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, cx, cy);
+      }
+
+      // 確定済みゾーン右上の「✕」削除バッジ
+      if (zIdx < this.exclusionZones.length) {
+        const bx = Math.min(cssW - 11, Math.max(11, zx + zw - 4));
+        const by = Math.min(cssH - 11, Math.max(11, zy + 4));
+        ctx.beginPath();
+        ctx.arc(bx, by, 10, 0, Math.PI * 2);
+        ctx.fillStyle = "#dc2626";
+        ctx.fill();
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "700 10px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("✕", bx, by + 0.5);
+      }
+      ctx.restore();
+    });
+
+    // スマホ指操作用の拡大ルーペ（4点ドラッグ中のみ）
     if (this.draggingSrcIdx >= 0) {
       const activeNorm = this.srcPoints[this.draggingSrcIdx];
       const loupeR = 52;
@@ -489,11 +607,42 @@ export class VideoTrackerController {
     ctx.restore();
   }
 
+  _normalizeDraftRect(draft) {
+    return {
+      x1: Math.max(0, Math.min(1, Math.min(draft.startX, draft.curX))),
+      y1: Math.max(0, Math.min(1, Math.min(draft.startY, draft.curY))),
+      x2: Math.max(0, Math.min(1, Math.max(draft.startX, draft.curX))),
+      y2: Math.max(0, Math.min(1, Math.max(draft.startY, draft.curY))),
+    };
+  }
+
   _onSrcPointerDown(e) {
     if (!this.hasCalibFrame) return;
     const r = this.calibVideoCanvas.getBoundingClientRect();
     const x = e.clientX - r.left;
     const y = e.clientY - r.top;
+
+    // まず既存の対象外ゾーン右上の「✕」削除ボタンのタップ判定（両モード共通でいつでも消せる）
+    for (let i = this.exclusionZones.length - 1; i >= 0; i--) {
+      const z = this.exclusionZones[i];
+      const bx = Math.min(r.width - 11, Math.max(11, z.x2 * r.width - 4));
+      const by = Math.min(r.height - 11, Math.max(11, z.y1 * r.height + 4));
+      if (Math.hypot(x - bx, y - by) <= 18) {
+        this.exclusionZones.splice(i, 1);
+        this._renderCalibVideoCanvas();
+        this.showToast("対象外スペースを削除しました");
+        return;
+      }
+    }
+
+    if (this.calibToolMode === "exclude") {
+      const nx = Math.max(0, Math.min(1, x / r.width));
+      const ny = Math.max(0, Math.min(1, y / r.height));
+      this.activeExclusionDraft = { startX: nx, startY: ny, curX: nx, curY: ny };
+      this.calibVideoCanvas.setPointerCapture(e.pointerId);
+      this._renderCalibVideoCanvas();
+      return;
+    }
 
     let bestIdx = -1;
     let bestDist = 36;
@@ -515,15 +664,38 @@ export class VideoTrackerController {
   }
 
   _onSrcPointerMove(e) {
-    if (this.draggingSrcIdx < 0) return;
     const r = this.calibVideoCanvas.getBoundingClientRect();
     const nx = Math.max(0.0, Math.min(1.0, (e.clientX - r.left) / r.width));
     const ny = Math.max(0.0, Math.min(1.0, (e.clientY - r.top) / r.height));
+
+    if (this.activeExclusionDraft) {
+      this.activeExclusionDraft.curX = nx;
+      this.activeExclusionDraft.curY = ny;
+      this._renderCalibVideoCanvas();
+      return;
+    }
+
+    if (this.draggingSrcIdx < 0) return;
     this.srcPoints[this.draggingSrcIdx] = [nx, ny];
     this._renderCalibVideoCanvas();
   }
 
   _onSrcPointerUp(e) {
+    if (this.activeExclusionDraft) {
+      const rectNorm = this._normalizeDraftRect(this.activeExclusionDraft);
+      this.activeExclusionDraft = null;
+      // 極小の誤タップ（幅・高さ2%未満）は無視し、有効なドラッグのみ追加
+      if (rectNorm.x2 - rectNorm.x1 >= 0.02 && rectNorm.y2 - rectNorm.y1 >= 0.02) {
+        this.exclusionZones.push(rectNorm);
+        this.showToast(`対象外スペースを追加しました（現在 ${this.exclusionZones.length} 箇所）`);
+      }
+      this._renderCalibVideoCanvas();
+      try {
+        this.calibVideoCanvas.releasePointerCapture(e.pointerId);
+      } catch (_) {}
+      return;
+    }
+
     if (this.draggingSrcIdx >= 0) {
       this.draggingSrcIdx = -1;
       this._renderCalibVideoCanvas();
@@ -612,6 +784,7 @@ export class VideoTrackerController {
         videoFileUrl: this.videoObjectUrl,
         srcPointsNorm: this.srcPoints,
         dstPointsNorm: this.dstPoints,
+        exclusionZonesNorm: this.exclusionZones,
         startSec,
         endSec,
         sampleFps,
@@ -1021,6 +1194,24 @@ export class VideoTrackerController {
       drawW = box.height * videoAspect;
       offsetX = (box.width - drawW) * 0.5;
       offsetY = 0;
+    }
+
+    // 設定された対象外スペースを元動画プレビュー上にも薄くガイド表示
+    if (this.exclusionZones && this.exclusionZones.length > 0) {
+      this.exclusionZones.forEach((z) => {
+        const zx = offsetX + z.x1 * drawW;
+        const zy = offsetY + z.y1 * drawH;
+        const zw = (z.x2 - z.x1) * drawW;
+        const zh = (z.y2 - z.y1) * drawH;
+        ctx.save();
+        ctx.fillStyle = "rgba(239, 68, 68, 0.16)";
+        ctx.fillRect(zx, zy, zw, zh);
+        ctx.strokeStyle = "rgba(248, 113, 113, 0.65)";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(zx, zy, zw, zh);
+        ctx.restore();
+      });
     }
 
     sampled.players.forEach((entry) => {

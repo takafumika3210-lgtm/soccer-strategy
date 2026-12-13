@@ -118,6 +118,41 @@ function computeContainment(a, b) {
 }
 
 /**
+ * 検出された人物・ボールのボックスまたは足元座標が、ユーザー指定の対象外スペースに入っているか判定する
+ * - 足元座標がゾーン内、胴体中心がゾーン内、または面積の28%以上がゾーンに重なっていれば除外(true)とする
+ */
+export function isDetectionInExclusionZone(boxNorm, footXNorm, footYNorm, exclusionZonesNorm) {
+  if (!exclusionZonesNorm || exclusionZonesNorm.length === 0) return false;
+
+  const centerX = (boxNorm.x1 + boxNorm.x2) * 0.5;
+  const centerY = (boxNorm.y1 + boxNorm.y2) * 0.5;
+  const boxArea = Math.max(1e-6, (boxNorm.x2 - boxNorm.x1) * (boxNorm.y2 - boxNorm.y1));
+
+  for (const z of exclusionZonesNorm) {
+    // 1. 足元点がゾーン内
+    if (footXNorm >= z.x1 && footXNorm <= z.x2 && footYNorm >= z.y1 && footYNorm <= z.y2) {
+      return true;
+    }
+    // 2. 全身の中心点がゾーン内（奥で立っている子の頭〜胴体を囲んだ場合でも足先のはみ出しに関係なく確実に除外）
+    if (centerX >= z.x1 && centerX <= z.x2 && centerY >= z.y1 && centerY <= z.y2) {
+      return true;
+    }
+    // 3. 面積の28%以上が対象外ゾーンと重複
+    const ix1 = Math.max(boxNorm.x1, z.x1);
+    const iy1 = Math.max(boxNorm.y1, z.y1);
+    const ix2 = Math.min(boxNorm.x2, z.x2);
+    const iy2 = Math.min(boxNorm.y2, z.y2);
+    if (ix2 > ix1 && iy2 > iy1) {
+      const interArea = (ix2 - ix1) * (iy2 - iy1);
+      if (interArea / boxArea >= 0.28) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * 重複検出およびタイル境界での部分重複を統合する Non-Maximum Suppression (NMS)
  */
 export function applyNMS(boxes, iouThreshold = 0.45) {
@@ -558,6 +593,7 @@ export class BrowserVisionEngine {
     videoFileUrl,
     srcPointsNorm,
     dstPointsNorm,
+    exclusionZonesNorm = [],
     startSec,
     endSec,
     sampleFps = 8,
@@ -674,6 +710,12 @@ export class BrowserVisionEngine {
         for (const det of detections) {
           const bw = det.x2 - det.x1;
           const bh = det.y2 - det.y1;
+          const boxNorm = {
+            x1: det.x1 / workW,
+            y1: det.y1 / workH,
+            x2: det.x2 / workW,
+            y2: det.y2 / workH,
+          };
 
           if (det.category === "sports ball") {
             // 人間サイズのような巨大誤検出や極端に細長いノイズを除外
@@ -683,9 +725,15 @@ export class BrowserVisionEngine {
             // ボールの中心下寄りを接地点とする
             const bxNorm = ((det.x1 + det.x2) * 0.5) / workW;
             const byNorm = (det.y1 + bh * 0.72) / workH;
+
+            // 対象外スペース内の予備ボール等を除外
+            if (isDetectionInExclusionZone(boxNorm, bxNorm, byNorm, exclusionZonesNorm)) {
+              continue;
+            }
+
             const mapped = applyHomography(H, bxNorm, byNorm);
 
-            const margin = filterOutside ? 0.14 : 0.65;
+            const margin = filterOutside ? 0.05 : 0.65;
             if (
               mapped.x < -margin ||
               mapped.x > 1.0 + margin ||
@@ -697,8 +745,8 @@ export class BrowserVisionEngine {
 
             ballCandidates.push({
               score: det.score,
-              x: Math.max(-0.05, Math.min(1.05, mapped.x)),
-              y: Math.max(-0.05, Math.min(1.05, mapped.y)),
+              x: Math.max(-0.04, Math.min(1.04, mapped.x)),
+              y: Math.max(-0.04, Math.min(1.04, mapped.y)),
               vx: bxNorm,
               vy: byNorm,
             });
@@ -710,9 +758,16 @@ export class BrowserVisionEngine {
             // 遠近法による足先バイアスを補正（底辺から身長の3.5%上が実際の両足重心接地点）
             const footXNorm = ((det.x1 + det.x2) * 0.5) / workW;
             const footYNorm = Math.max(0, det.y2 - bh * 0.035) / workH;
+
+            // ユーザー指定の対象外スペース（奥の待機児童・ベンチ等）に入っている人物を確実に除外
+            if (isDetectionInExclusionZone(boxNorm, footXNorm, footYNorm, exclusionZonesNorm)) {
+              continue;
+            }
+
             const mapped = applyHomography(H, footXNorm, footYNorm);
 
-            const margin = filterOutside ? 0.13 : 0.65;
+            // コート外除外がONのときはライン際4%までに厳格化し、奥のライン外に立つ待機列を拾いにくくする
+            const margin = filterOutside ? 0.04 : 0.65;
             if (
               mapped.x < -margin ||
               mapped.x > 1.0 + margin ||
@@ -724,14 +779,9 @@ export class BrowserVisionEngine {
 
             personCandidates.push({
               box: det,
-              boxNorm: {
-                x1: det.x1 / workW,
-                y1: det.y1 / workH,
-                x2: det.x2 / workW,
-                y2: det.y2 / workH,
-              },
-              px: Math.max(-0.05, Math.min(1.05, mapped.x)),
-              py: Math.max(-0.05, Math.min(1.05, mapped.y)),
+              boxNorm,
+              px: Math.max(-0.04, Math.min(1.04, mapped.x)),
+              py: Math.max(-0.04, Math.min(1.04, mapped.y)),
               vx: Number(footXNorm.toFixed(4)),
               vy: Number(footYNorm.toFixed(4)),
             });

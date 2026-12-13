@@ -1,5 +1,5 @@
 // Service Worker v3: blob: URLや動画Rangeリクエストへの干渉を完全防止
-const CACHE_NAME = "soccer-tactical-pwa-v4";
+const CACHE_NAME = "soccer-tactical-pwa-v5";
 
 self.addEventListener("install", () => {
   self.skipWaiting();
